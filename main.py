@@ -1305,21 +1305,20 @@ def format_query_json(query: str, result: Any = None, error: Exception | None = 
     return json.dumps(payload, indent=2, ensure_ascii=False, default=str)
 
 
-def run_json_query(bridge, query: str) -> int:
+def run_json_query(bridge, query: str) -> None:
     """Run one query and write only a JSON document to stdout.
 
     Progress output printed while the query runs is sent to stderr so that
-    stdout can be parsed directly. Returns the process exit code.
+    stdout can be parsed directly. If the query fails, the JSON document
+    describing the error is still written, then the exception is re-raised.
     """
-    error = None
-    result = None
-    with contextlib.redirect_stdout(sys.stderr):
-        try:
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
             result = bridge.process_query(query)
-        except Exception as e:  # noqa: BLE001 - report any failure as JSON
-            error = e
-    print(format_query_json(query, result, error))
-    return 1 if error else 0
+    except Exception as e:
+        print(format_query_json(query, error=e))
+        raise
+    print(format_query_json(query, result))
 
 
 def main():
@@ -1461,9 +1460,10 @@ def main():
     else:
         # Single query mode
         if json_output:
-            return run_json_query(bridge, args.query)
-        result = bridge.process_query(args.query)
-        print(result)
+            run_json_query(bridge, args.query)
+        else:
+            result = bridge.process_query(args.query)
+            print(result)
 
 
 if __name__ == "__main__":

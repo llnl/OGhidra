@@ -47,10 +47,18 @@ class TestJsonOutput(unittest.TestCase):
         self.assertFalse(rc)
         self.assertEqual(json.loads(out)["response"], "hello")
 
-    def test_error_reported_with_nonzero_exit(self):
-        rc, out = self._run(["-q", "x", "--output=JSON"], _fake_bridge(exc=RuntimeError("bad")))
-        self.assertEqual(rc, 1)
-        self.assertEqual(json.loads(out)["error"], "RuntimeError: bad")
+    def test_error_is_reported_as_json_then_raised(self):
+        bridge = _fake_bridge(exc=RuntimeError("bad"))
+        with (
+            patch.object(sys, "argv", ["main.py", "-q", "x", "--output=JSON"]),
+            patch.object(main, "Bridge", return_value=bridge),
+            patch("sys.stdout") as out,
+            patch("sys.stderr"),
+            self.assertRaises(RuntimeError),
+        ):
+            main.main()
+        written = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertEqual(json.loads(written)["error"], "RuntimeError: bad")
 
     def test_text_default_unchanged(self):
         rc, out = self._run(["-q", "x"], _fake_bridge("plain"))
