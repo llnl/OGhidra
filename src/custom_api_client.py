@@ -11,9 +11,10 @@ import random
 import threading
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import requests
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
@@ -26,6 +27,79 @@ def is_retryable_exception(e):
     if isinstance(e, requests.exceptions.HTTPError):
         return e.response is not None and e.response.status_code in [429, 500, 503]
     return isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+
+
+type JsonValue = Mapping[str, JsonValue] | Sequence[JsonValue] | str | int | float | bool | None
+type ResponseSource = Literal["content", "reasoning", "refusal"]
+
+_REASONING_BLOCK_TYPES = {"reasoning", "reasoning.text", "thinking", "thought"}
+_REASONING_TEXT_KEYS = ("reasoning_content", "reasoning", "thinking")
+_REASONING_KEYS = (*_REASONING_TEXT_KEYS, "reasoning_details")
+_BLOCK_TEXT_KEYS = ("text", *_REASONING_TEXT_KEYS, "summary")
+
+
+def _join_blocks(blocks: list[JsonValue], *, reasoning_filter: bool | None = None) -> str:
+    """Join non-empty text from a list of OpenAI-compatible message or reasoning blocks."""
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, str) and block.strip() and reasoning_filter is not True:
+            parts.append(block)
+        elif isinstance(block, dict):
+            if reasoning_filter is not None:
+                is_reasoning = str(block.get("type") or "").lower() in _REASONING_BLOCK_TYPES
+                if is_reasoning != reasoning_filter:
+                    continue
+            for key in _BLOCK_TEXT_KEYS:
+                val = block.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
+                    break
+    return "\n".join(parts)
+
+
+def extract_chat_completion_text(data: JsonValue) -> tuple[str, ResponseSource] | None:
+    """Extract (text, source) from a chat completion payload, or None when no text is present."""
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return None
+
+    finish_reason = str(choice.get("finish_reason") or "").lower()
+
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content, "content"
+    if isinstance(content, list):
+        text = _join_blocks(content, reasoning_filter=False)
+        if text:
+            return text, "content"
+        if finish_reason != "length":
+            reasoning_blocks = _join_blocks(content, reasoning_filter=True)
+            if reasoning_blocks:
+                return reasoning_blocks, "reasoning"
+
+    if finish_reason != "length":
+        for container in (message, choice):
+            for key in _REASONING_KEYS:
+                raw = container.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return raw, "reasoning"
+                if isinstance(raw, list):
+                    text = _join_blocks(raw)
+                    if text:
+                        return text, "reasoning"
+
+    refusal = message.get("refusal")
+    if isinstance(refusal, str) and refusal.strip():
+        return refusal, "refusal"
+
+    return None
 
 
 class CustomAPIClient:
@@ -539,17 +613,29 @@ class CustomAPIClient:
             response = retryer(do_post)
             data = response.json()
 
-            # Extract response
-            if "choices" in data and len(data["choices"]) > 0:
-                response_text = data["choices"][0].get("message", {}).get("content", "")
-            else:
-                self.logger.warning("Unexpected Custom API response format")
+            # Extract response across content and reasoning fields
+            extracted = extract_chat_completion_text(data)
+            response_source: ResponseSource | None = None
+            if extracted is None:
                 response_text = ""
+                choices = data.get("choices") if isinstance(data, dict) else None
+                finish_reason = (
+                    choices[0].get("finish_reason")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                    else None
+                )
+                self.logger.warning(f"[Custom API] Empty text in chat completion response (finish_reason={finish_reason})")
+            else:
+                response_text, response_source = extracted
+                if response_source == "reasoning":
+                    self.logger.info(
+                        f"[Custom API] Response 'content' was empty; extracted {len(response_text)} chars from reasoning field"
+                    )
 
             # Log success
             if self.llm_logging_enabled:
                 duration_ms = (time.time() - start_time) * 1000 if start_time else 0
-                usage = data.get("usage", {})
+                usage = data.get("usage", {}) if isinstance(data, dict) else {}
                 self._log_llm_interaction(
                     "generate_response",
                     {
@@ -558,6 +644,7 @@ class CustomAPIClient:
                         "phase": phase,
                         "status": "success",
                         "response": response_text if self.llm_log_responses else "[REDACTED]",
+                        "response_source": response_source,
                         "tokens": usage if self.llm_log_tokens else None,
                         "duration_ms": duration_ms if self.llm_log_timing else None,
                     },
