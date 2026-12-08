@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from src.bridge import Bridge
 from src.config import BridgeConfig
-from src.custom_api_client import CustomAPIClient, extract_chat_completion_text
+from src.custom_api_client import CustomAPIClient, JsonValue, extract_chat_completion_text
 
 
 class CustomAPIResponseParsingTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class CustomAPIResponseParsingTests(unittest.TestCase):
         return resp
 
     def test_standard_string_content_takes_precedence_over_reasoning(self):
-        payload = {
+        payload: JsonValue = {
             "choices": [
                 {
                     "message": {
@@ -72,8 +72,8 @@ class CustomAPIResponseParsingTests(unittest.TestCase):
                 result = client.generate("Analyze binary")
                 self.assertEqual(result, expected)
 
-    def test_truncated_reasoning_on_length_returns_empty_string_for_bridge_recovery(self):
-        truncated_payload = {
+    def test_truncated_reasoning_on_length_returns_none(self):
+        truncated_payload: JsonValue = {
             "choices": [
                 {
                     "message": {
@@ -85,7 +85,7 @@ class CustomAPIResponseParsingTests(unittest.TestCase):
                 }
             ]
         }
-        self.assertEqual(extract_chat_completion_text(truncated_payload), ("", "empty"))
+        self.assertIsNone(extract_chat_completion_text(truncated_payload))
 
     def test_structured_content_blocks_and_reasoning_details(self):
         mixed_blocks = {
@@ -105,7 +105,7 @@ class CustomAPIResponseParsingTests(unittest.TestCase):
             ("FINAL RESPONSE: Binary initializes Winsock.", "content"),
         )
 
-        reasoning_details_payload = {
+        reasoning_details_payload: JsonValue = {
             "choices": [
                 {
                     "message": {
@@ -121,22 +121,64 @@ class CustomAPIResponseParsingTests(unittest.TestCase):
             ("EXECUTE: get_current_function()", "reasoning"),
         )
 
+        for block_key in ("reasoning_content", "reasoning", "thinking", "summary"):
+            with self.subTest(block_key=block_key):
+                block_payload: JsonValue = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [{"type": "reasoning", block_key: "EXECUTE: list_imports()"}],
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+                self.assertEqual(
+                    extract_chat_completion_text(block_payload),
+                    ("EXECUTE: list_imports()", "reasoning"),
+                )
+
     @patch("src.custom_api_client.requests.post")
     def test_null_content_and_malformed_payloads_always_return_string(self, post):
         client = self._make_client()
-        for payload, expected in (
+        cases: tuple[tuple[JsonValue, str], ...] = (
             ({"choices": [{"message": {"content": None}, "finish_reason": "length"}]}, ""),
             ({"choices": [{"message": {"content": None, "refusal": "Blocked"}}]}, "Blocked"),
             ({"choices": None}, ""),
             ({"choices": []}, ""),
             ({}, ""),
+            (["unexpected"], ""),
             (None, ""),
-        ):
+        )
+        for payload, expected in cases:
             with self.subTest(payload=payload):
+                if expected == "":
+                    self.assertIsNone(extract_chat_completion_text(payload))
                 post.return_value = self._mock_response(payload)
                 result = client.generate("Analyze binary")
                 self.assertIsInstance(result, str)
                 self.assertEqual(result, expected)
+
+    @patch("src.custom_api_client.requests.post")
+    def test_empty_response_logs_warning_and_none_response_source(self, post):
+        client = self._make_client()
+        client.llm_logging_enabled = True
+        client.llm_log_prompts = False
+        client.llm_log_responses = True
+        client.llm_log_tokens = False
+        client.llm_log_timing = False
+
+        post.return_value = self._mock_response({"choices": [{"message": {"content": None}, "finish_reason": "length"}]})
+
+        with patch.object(client, "_log_llm_interaction") as log_interaction:
+            result = client.generate("Analyze binary")
+
+        self.assertEqual(result, "")
+        client.logger.warning.assert_called_once()
+        event_type, logged_payload = log_interaction.call_args_list[-1].args
+        self.assertEqual(event_type, "generate_response")
+        self.assertEqual(logged_payload["response"], "")
+        self.assertIsNone(logged_payload["response_source"])
 
     @patch("src.custom_api_client.requests.post")
     def test_bridge_execution_loop_end_to_end_with_gpt_oss_payloads(self, post):
