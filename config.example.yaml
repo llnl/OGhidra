@@ -43,6 +43,11 @@ lm:
 
 max_iters: 6
 
+# Overall workflow deadlines include lock waits, setup, analysis, writes and notes.
+# Progress and model retries do not reset them. Restart after changing settings.
+rename_timeout_sec: 300
+bulk_rename_timeout_sec: 600
+
 # Keep the same investigation and naming analysis, with independent bulk workers.
 # Start at 1; compare 2, 4, and 5 if the model endpoint supports concurrent inference.
 # Ghidra calls and rename writes remain serialized. Restart after changing this.

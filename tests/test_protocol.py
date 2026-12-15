@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import dspy
 import pytest
 from dspy.utils import DummyLM
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 from oghidra_workflows import connections, server
 from oghidra_workflows.config import AppConfig
@@ -75,6 +77,7 @@ async def test_bulk_mcp_contract_defaults_to_preview_and_exposes_cursor(monkeypa
         obsidian_session,
         vault_path,
         analysis_programs,
+        progress_callback,
     ):
         observed.append((apply, limit, cursor))
         return SimpleNamespace(
@@ -102,7 +105,44 @@ async def test_bulk_mcp_contract_defaults_to_preview_and_exposes_cursor(monkeypa
     assert properties["limit"]["default"] == 5
     assert properties["limit"]["minimum"] == 1
     assert properties["limit"]["maximum"] == 25
+    assert "ctx" not in properties
+    assert "may take minutes" in tool.description
     assert observed == [(False, 5, None), (True, 2, "previous")]
+
+
+@pytest.mark.parametrize("request_progress", [False, True])
+async def test_bulk_progress_crosses_mcp_transport_only_when_requested(
+    request_progress,
+):
+    events = []
+
+    async def progress(progress, total, message):
+        events.append((progress, total, message))
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(__file__).with_name("fixture_workflow_server.py"))],
+    )
+    async with (
+        asyncio.timeout(30),
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        response = await session.call_tool(
+            "rename_all_functions",
+            {"apply": False},
+            progress_callback=progress if request_progress else None,
+        )
+        assert not response.isError
+        assert response.structuredContent["status"] == "previewed"
+    if request_progress:
+        assert [event[0] for event in events] == list(range(7))
+        assert events[0][1] is None
+        assert events[-1] == (6, 6, "Batch finished: previewed")
+        assert any("Analyzed 1 of 1" in event[2] for event in events)
+    else:
+        assert events == []
 
 
 async def test_mcp_apply_contract_preserves_existing_defaults(monkeypatch):
@@ -136,6 +176,49 @@ async def test_mcp_apply_contract_preserves_existing_defaults(monkeypatch):
 
     assert tool.parameters["properties"]["apply"]["default"] is True
     assert observed == [True, False]
+
+
+async def test_bulk_job_tools_cross_real_mcp_transport_without_progress_token():
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(__file__).with_name("fixture_workflow_server.py"))],
+    )
+    async with (
+        asyncio.timeout(30),
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        started = await session.call_tool(
+            "start_bulk_rename", {"request_key": "preview-batch"}
+        )
+        assert not started.isError
+        job_id = started.structuredContent["job_id"]
+        duplicate = await session.call_tool(
+            "start_bulk_rename", {"request_key": "preview-batch"}
+        )
+        assert not duplicate.isError and duplicate.structuredContent["job_id"] == job_id
+        status = await session.call_tool("get_rename_job_status", {"job_id": job_id})
+        assert not status.isError and status.structuredContent["state"] == "completed"
+        assert status.structuredContent["processed_count"] == 1
+        assert status.structuredContent["result_available"] is True
+        assert (
+            "items" not in status.structuredContent
+            and "result" not in status.structuredContent
+        )
+        final = await session.call_tool("get_rename_job_result", {"job_id": job_id})
+        assert not final.isError
+        assert final.structuredContent["result"]["status"] == "previewed"
+        assert final.structuredContent["result"]["items"][0]["status"] == "proposed"
+        cancelled = await session.call_tool("cancel_rename_job", {"job_id": job_id})
+        assert (
+            not cancelled.isError
+            and cancelled.structuredContent["state"] == "completed"
+        )
+        malformed = await session.call_tool(
+            "get_rename_job_status", {"job_id": job_id, "wait_sec": 21}
+        )
+        assert malformed.isError
 
 
 async def test_dspy_react_calls_native_mcp_tool():

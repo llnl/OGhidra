@@ -179,6 +179,71 @@ async def test_preview_filters_and_paginates_without_writing():
     assert all(args["limit"] == 1000 for args in searches)
 
 
+@pytest.mark.parametrize("apply", [False, True])
+async def test_bulk_progress_reports_stages_and_actual_outcomes(apply):
+    events = []
+    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(3)])
+    session.decompile_fail.add("00000001")
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
+    result = await rename_all(
+        session,
+        CATALOG,
+        Program(),
+        apply=apply,
+        progress_callback=report,
+        analysis_programs=[Program(), Program()],
+    )
+    assert result.status == "partial"
+    assert [event[0] for event in events] == list(range(1, 13))
+    assert events[0][1] is None
+    assert all(event[1] == 12 for event in events[1:])
+    messages = [event[2] for event in events]
+    assert (
+        "Discovering generic functions; discovery may scan the whole program"
+        in messages
+    )
+    assert any(message.startswith("Prepared 3 of 3 functions") for message in messages)
+    assert "Analyzed 2 of 3 functions" in messages
+    assert "Analysis skipped for 1 of 3 functions: preparation failed" in messages
+    status = "renamed" if apply else "proposed"
+    assert f"Processed 1 of 3 functions: {status}" in messages
+    assert "Processed 2 of 3 functions: failed" in messages
+    assert messages[-1] == "Batch finished: partial"
+    assert all(
+        "int f(" not in message and "/app.exe" not in message for message in messages
+    )
+
+
+async def test_bulk_progress_failure_does_not_interrupt_verified_writes():
+    async def unavailable(progress, total, message):
+        raise ConnectionError("notification unavailable")
+
+    result = await rename_all(
+        Session([symbol("00000001", "FUN_1")]),
+        CATALOG,
+        Program(),
+        apply=True,
+        progress_callback=unavailable,
+    )
+    assert result.items[0].status == "renamed"
+
+
+async def test_empty_batch_progress_finishes_without_writes():
+    events = []
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
+    session = Session([])
+    result = await rename_all(session, CATALOG, Program(), progress_callback=report)
+    assert result.items == []
+    assert events[-1] == (3, 3, "Batch finished: previewed")
+    assert not any(name == "rename_function" for name, _ in session.calls)
+
+
 @pytest.mark.parametrize("workers", [2, 4, 5])
 async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers):
     session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(5)])
@@ -188,6 +253,10 @@ async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers)
     peak = 0
     finished = []
     later_finished = asyncio.Event()
+    progress_events = []
+
+    async def report(progress, total, message):
+        progress_events.append(message)
 
     class ConcurrentProgram(Program):
         def __init__(self):
@@ -216,13 +285,19 @@ async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers)
     programs = [ConcurrentProgram() for _ in range(workers)]
     task = asyncio.create_task(
         rename_all(
-            session, CATALOG, programs[0], apply=True, analysis_programs=programs
+            session,
+            CATALOG,
+            programs[0],
+            apply=True,
+            analysis_programs=programs,
+            progress_callback=report,
         )
     )
     try:
         await asyncio.wait_for(saturated.wait(), 2)
         assert not any(name == "rename_function" for name, _ in session.calls)
         assert sum(name == "decompile_function" for name, _ in session.calls) == 5
+        assert progress_events[-1].startswith("Prepared 5 of 5")
     finally:
         release.set()
         result = await task
@@ -654,14 +729,23 @@ async def test_duplicate_name_rejection_is_reported_and_other_target_continues()
 
 
 async def test_program_switch_aborts_before_next_write():
+    events = []
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
     class SwitchingProgram(Program):
         async def acall(self, **kwargs):
             session.program = "/other.exe"
             return await super().acall(**kwargs)
 
     session = Session([symbol("00000001", "FUN_1")])
-    result = await rename_all(session, CATALOG, SwitchingProgram(), apply=True)
+    result = await rename_all(
+        session, CATALOG, SwitchingProgram(), apply=True, progress_callback=report
+    )
     assert result.status == "aborted"
+    assert events[-1][2] == "Batch stopped: aborted"
+    assert events[-1][0] < events[-1][1]
     assert not any(name == "rename_function" for name, _ in session.calls)
 
 

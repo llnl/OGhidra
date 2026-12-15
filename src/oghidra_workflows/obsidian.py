@@ -1,5 +1,6 @@
 """Obsidian vault integration for function analysis notes."""
 
+import json
 import re
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -8,7 +9,7 @@ from typing import Any
 from mcp import ClientSession
 from pydantic import BaseModel
 
-from .diagnostics import logger, operation
+from .diagnostics import logger, operation, redact
 from .workflow import Proposal, result_data
 
 
@@ -277,7 +278,12 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
         key, value = line.split(":", 1)
         key = key.strip()
-        value = value.strip().strip('"')
+        value = value.strip()
+        if value.startswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = value.strip('"')
 
         # Handle lists
         if value.startswith("[") and value.endswith("]"):
@@ -294,6 +300,109 @@ def note_matches_function(content: str, binary_name: str, address: str) -> bool:
     return frontmatter.get("binary_name") == binary_name and frontmatter.get(
         "address"
     ) == format_address(address)
+
+
+def update_workflow_status(
+    content: str,
+    request_id: str,
+    analysis_state: str,
+    outcome: str,
+    phase: str,
+    detail: str,
+) -> str:
+    """Replace only the automated status section, retaining all other note content."""
+    # JSON strings keep untrusted diagnostics on one line and escape control characters.
+    section = (
+        "## Workflow Status\n"
+        f"- Latest attempt: {datetime.now(UTC).isoformat()}\n"
+        f"- Request ID: {json.dumps(request_id)}\n"
+        f"- Analysis state: {analysis_state}\n"
+        f"- Rename outcome: {outcome}\n"
+        f"- Interrupted phase: {json.dumps(phase)}\n"
+        f"- Detail: {json.dumps(redact(detail)[:500])}\n\n"
+    )
+    pattern = r"^## Workflow Status\n.*?(?=^#{1,2} |^---\s*$|\Z)"
+    if re.search(pattern, content, re.MULTILINE | re.DOTALL):
+        return re.sub(
+            pattern, lambda _: section, content, flags=re.MULTILINE | re.DOTALL
+        )
+    return content.rstrip() + "\n\n" + section
+
+
+async def write_workflow_status_note(
+    session: ClientSession,
+    vault_path: str,
+    binary_name: str,
+    address: str,
+    old_name: str,
+    request_id: str,
+    analysis_state: str,
+    outcome: str,
+    phase: str,
+    detail: str,
+) -> None:
+    """Persist an attempt status without changing names, moving notes, or losing analysis."""
+    content, path = await read_function_note(
+        session, vault_path, binary_name, old_name, address
+    )
+    if content is None:
+        # Match the existing frontmatter reader while escaping untrusted identity fields.
+        content = (
+            f"---\nbinary_name: {json.dumps(binary_name, ensure_ascii=False)}\n"
+            f'address: "{format_address(address)}"\n'
+            f"original_name: {json.dumps(old_name, ensure_ascii=False)}\n---\n"
+            "# Function workflow attempt\n"
+        )
+    updated = update_workflow_status(
+        content, request_id, analysis_state, outcome, phase, detail
+    )
+    if path is not None:
+        # Recheck ownership immediately before writing to the existing path.
+        current = result_data(await session.call_tool("vault_read", {"path": path}))
+        current = (
+            current.get("content", "") if isinstance(current, dict) else str(current)
+        )
+        if not note_matches_function(current, binary_name, address):
+            raise NoteCollisionError("Existing note belongs to another function")
+        updated = update_workflow_status(
+            current, request_id, analysis_state, outcome, phase, detail
+        )
+        result = await session.call_tool(
+            "vault_write", {"path": path, "content": updated}
+        )
+        if result.isError:
+            raise RuntimeError("Obsidian status write failed; inspect vault")
+    else:
+        candidates = (
+            f"functions/{make_note_filename(old_name)}",
+            f"functions/{make_disambiguated_note_filename(old_name, binary_name, address)}",
+        )
+        for candidate in candidates:
+            existing = await session.call_tool("vault_read", {"path": candidate})
+            if existing.isError:
+                if not _note_missing(existing):
+                    raise RuntimeError("Obsidian destination check failed")
+                path = candidate
+                break
+            current = result_data(existing)
+            current = (
+                current.get("content", "")
+                if isinstance(current, dict)
+                else str(current)
+            )
+            if note_matches_function(current, binary_name, address):
+                path = candidate
+                updated = update_workflow_status(
+                    current, request_id, analysis_state, outcome, phase, detail
+                )
+                break
+        else:
+            raise NoteCollisionError("Destination note belongs to another function")
+        result = await session.call_tool(
+            "vault_write", {"path": path, "content": updated}
+        )
+        if result.isError:
+            raise RuntimeError("Obsidian status write failed; inspect vault")
 
 
 def extract_human_notes(content: str) -> str:

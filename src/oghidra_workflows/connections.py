@@ -16,6 +16,28 @@ from .config import MCPServerConfig, StdioServerConfig
 from .diagnostics import endpoint, logger, operation, redact, register_secret
 
 
+class _ConnectionStack(AsyncExitStack):
+    """Bound cleanup of partially initialized connections as well as ready sessions."""
+
+    def __init__(self):
+        super().__init__()
+        self.cleanup_deadline = None
+
+    def start_cleanup(self):
+        """Share one cleanup allowance across a cancelled peer and the remaining stack."""
+        if self.cleanup_deadline is None:
+            self.cleanup_deadline = asyncio.get_running_loop().time() + 5
+        return self.cleanup_deadline
+
+    async def __aexit__(self, *exc):
+        try:
+            async with asyncio.timeout_at(self.start_cleanup()):
+                return await super().__aexit__(*exc)
+        except Exception as error:  # noqa: BLE001 - preserve the original operation outcome.
+            logger.warning("mcp.cleanup_failed", extra={"error": redact(str(error))})
+            return False
+
+
 class SerializedSession:
     """Serialize workflow and evidence calls through the same MCP session."""
 
@@ -54,13 +76,15 @@ async def connect(
 ]:
     # The outer scope also captures ExceptionGroups raised by SDK cleanup.
     with operation("mcp.session_lifecycle"):
-        async with AsyncExitStack() as stack:
+        async with _ConnectionStack() as stack:
             sessions: dict[str, ClientSession | SerializedSession] = {}
             catalogs: dict[str, dict[str, Tool]] = {}
             evidence_tools: list[dspy.Tool] = []
             for name, config in servers.items():
                 optional = name == "obsidian"
                 peer_stack = AsyncExitStack() if optional else stack
+                if optional:
+                    stack.push_async_callback(_close_optional, peer_stack, name)
                 try:
                     fields = {"mcp_server": name, "transport": config.transport}
                     if isinstance(config, StdioServerConfig):
@@ -149,14 +173,19 @@ async def connect(
                             )
                             tool.name = f"{name}__{tool_name}"
                             peer_tools.append(tool)
-                    if optional:
-                        stack.push_async_callback(_close_optional, peer_stack, name)
                     sessions[name], catalogs[name] = tool_session, catalog
                     evidence_tools.extend(peer_tools)
                 except (Exception, asyncio.CancelledError) as exc:
                     if not optional:
                         raise
-                    await _close_optional(peer_stack, name)
+                    if isinstance(exc, asyncio.CancelledError):
+                        try:
+                            async with asyncio.timeout_at(stack.start_cleanup()):
+                                await _close_optional(peer_stack, name)
+                        except TimeoutError:
+                            logger.warning("mcp.optional_cleanup_timeout")
+                    else:
+                        await _close_optional(peer_stack, name)
                     # MCP can cancel this task on connection failure; preserve
                     # cancellation only when the caller still has one pending.
                     if (
@@ -164,6 +193,9 @@ async def connect(
                         and asyncio.current_task().cancelling()
                     ):
                         raise
+                    # A peer's own cancelled scope has now been closed; later
+                    # normal workflow cleanup receives its own allowance.
+                    stack.cleanup_deadline = None
                     logger.warning(
                         "mcp.optional_unavailable",
                         extra={"mcp_server": name, "error": redact(str(exc))},

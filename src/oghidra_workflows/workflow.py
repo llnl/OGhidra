@@ -5,8 +5,9 @@ import base64
 import binascii
 import json
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Literal
 
 import dspy
@@ -312,12 +313,15 @@ async def _write_analysis_note(
     proposal: Proposal,
     existing_content: str | None,
     existing_path: str | None,
+    *,
+    request_id: str = "",
 ) -> None:
     """Build and write one verified rename's note using the shared note format."""
     from .obsidian import (
         FunctionLink,
         extract_human_notes,
         format_function_note,
+        update_workflow_status,
         write_function_note,
     )
 
@@ -388,6 +392,9 @@ async def _write_analysis_note(
         callees=callees,
         existing_human_notes=extract_human_notes(existing_content or ""),
     )
+    note_content = update_workflow_status(
+        note_content, request_id, "complete", "renamed", "", ""
+    )
     await write_function_note(
         obsidian_session,
         vault_path,
@@ -417,6 +424,52 @@ async def rename_current(
     obsidian_session: ClientSession | None = None,
     vault_path: str | None = None,
 ) -> RenameResult:
+    """Persist the captured attempt's status even when analysis or application fails."""
+    run = workflow_run.get() or WorkflowRun()
+    run.apply, run.notes_enabled = apply, bool(vault_path)
+    try:
+        result = await _rename_current(
+            session, catalog, program, apply, obsidian_session, vault_path, run=run
+        )
+    except Exception as exc:
+        if apply and run.active:
+            ready = run.active
+            ready.item.status = "failed"
+            ready.item.detail = redact(str(exc))
+            if ready.analysis_state != "complete":
+                ready.analysis_state = "failed"
+            await _write_attempt_note(
+                session, obsidian_session, vault_path, run.binary_name, ready, run
+            )
+        raise
+    if apply:
+        ready = run.active
+        ready.item.status = result.status
+        ready.item.proposal = result.proposal
+        ready.item.observed_name = result.observed_name
+        ready.item.detail = result.detail
+        ready.entry_point = result.function_entry_address
+        ready.processed = True
+        await _write_attempt_note(
+            session, obsidian_session, vault_path, result.binary_name, ready, run
+        )
+        if ready.item.note_detail:
+            result.detail = (result.detail + "; " + ready.item.note_detail).lstrip("; ")
+    return result
+
+
+async def _rename_current(
+    session: ClientSession,
+    catalog: dict[str, Tool],
+    program: RenameProgram,
+    apply: bool = True,
+    obsidian_session: ClientSession | None = None,
+    vault_path: str | None = None,
+    *,
+    run: "WorkflowRun",
+) -> RenameResult:
+    run.check_deadline()
+    run.phase = "target capture"
     if missing := REQUIRED_GHIDRA_TOOLS - catalog.keys():
         raise ValueError(
             f"pyghidra-mcp missing required tools: {sorted(missing)}. "
@@ -439,6 +492,18 @@ async def rename_current(
             "function_name": target.active_function,
         },
     )
+    run.binary_name = target.active_program
+    ready = _RenameAttempt(
+        _RenameIdentity(target.active_function, target.active_address),
+        BulkRenameItem(
+            status="failed",
+            address=target.active_address,
+            old_name=target.active_function,
+        ),
+    )
+    run.active = ready
+    run.prepared.append(ready)
+    run.phase = ready.phase = "preparation"
     # active_address can be inside a function. Upstream resolves the containing
     # function, so names (which can be ambiguous) are never used as write targets.
     arguments = {
@@ -465,6 +530,7 @@ async def rename_current(
                 f"Decompilation failed: {function.error or function.code or 'empty response'}"
             )
 
+    ready.function = function
     existing_content = None
     existing_path = None
     note_error = ""
@@ -480,6 +546,12 @@ async def rename_current(
         if existing_content:
             existing_analysis = f"Prior analysis from vault:\n{existing_content[:2000]}"
 
+    ready.existing_content, ready.existing_path, ready.note_error = (
+        existing_content,
+        existing_path,
+        note_error,
+    )
+    run.phase = ready.phase = "analysis"
     with operation("dspy.rename_program"):
         prediction = await program.acall(
             function_name=target.active_function,
@@ -496,11 +568,17 @@ async def rename_current(
         old_name=target.active_function,
         proposal=proposal,
     )
+    run.result = result
+    ready.item.proposal = proposal
+    ready.item.status = "proposed"
+    ready.analysis_state = "complete"
     if not apply:
         logger.info(
             "workflow.proposal_ready", extra={"suggested_name": proposal.suggested_name}
         )
         return result
+    run.check_deadline()
+    run.phase = ready.phase = "prewrite check"
     with operation("ghidra.prewrite_check"):
         current = GuiContext.model_validate(
             result_data(await session.call_tool("get_gui_context", {}))
@@ -513,7 +591,10 @@ async def rename_current(
         result.status, result.observed_name = "unchanged", target.active_function
         return result
     # Do not retry a mutation when the response might have been lost.
+    run.check_deadline()
     result.status = "verification_failed"
+    ready.rename_issued = True
+    run.phase = ready.phase = "rename issuance"
     try:
         with operation(
             "ghidra.rename_function",
@@ -530,6 +611,7 @@ async def rename_current(
                 )
             )
         result.function_entry_address = receipt.address
+        run.phase = ready.phase = "rename verification"
         with operation("ghidra.verify_rename"):
             current = GuiContext.model_validate(
                 result_data(await session.call_tool("get_gui_context", {}))
@@ -555,36 +637,7 @@ async def rename_current(
             result.detail = "Rename receipt or GUI read-back did not match; inspect Ghidra before retrying."
     except Exception as exc:  # noqa: BLE001 - any post-write failure is uncertain.
         logger.exception("workflow.rename_outcome_uncertain")
-        result.detail = (
-            f"Write outcome uncertain; inspect Ghidra before retrying: {exc}"
-        )
-
-    if result.status == "renamed" and obsidian_session and vault_path:
-        if note_error:
-            result.detail = note_error
-        else:
-            try:
-                await _write_analysis_note(
-                    session,
-                    obsidian_session,
-                    vault_path,
-                    target.active_program,
-                    target.active_address,
-                    target.active_function,
-                    result.observed_name or proposal.suggested_name,
-                    result.function_entry_address,
-                    function,
-                    proposal,
-                    existing_content,
-                    existing_path,
-                )
-            except Exception as exc:  # noqa: BLE001 - note writes are best effort.
-                result.detail = f"Obsidian note failed: {redact(str(exc))}"
-                logger.warning(
-                    "workflow.obsidian_write_failed", extra={"error": redact(str(exc))}
-                )
-    elif result.status == "renamed" and vault_path and not obsidian_session:
-        result.detail = "Obsidian unavailable; note was not written"
+        result.detail = f"Write outcome uncertain; inspect Ghidra before retrying: {redact(str(exc))}"
 
     return result
 
@@ -668,15 +721,222 @@ def _finish_bulk(
 
 
 @dataclass
-class _PreparedBulkRename:
-    """Keep each target's analysis inputs and note state together until application."""
+class _RenameIdentity:
+    """A single-function target's captured note identity."""
 
-    target: FunctionSymbol
+    name: str
+    address: str
+
+
+@dataclass
+class _RenameAttempt:
+    """Keep captured analysis, application, and note state for one attempted function."""
+
+    target: FunctionSymbol | _RenameIdentity
     item: BulkRenameItem
     function: Decompilation | None = None
     existing_content: str | None = None
     existing_path: str | None = None
     note_error: str = ""
+    analysis_state: str = "incomplete"
+    phase: str = "preparation"
+    rename_issued: bool = False
+    processed: bool = False
+    entry_point: str | None = None
+
+
+@dataclass
+class WorkflowRun:
+    """Retain recoverable outcomes independently of the deadline's cancelled stack."""
+
+    request_id: str = ""
+    budget: float = 0
+    phase: str = "waiting for workflow lock"
+    result: RenameResult | BulkRenameResult | None = None
+    prepared: list[_RenameAttempt] = field(default_factory=list)
+    active: _RenameAttempt | None = None
+    after: str | None = None
+    apply: bool = False
+    notes_enabled: bool = False
+    binary_name: str = ""
+    deadline: float | None = None
+    more: bool = True
+    selected_count: int = 0
+    cancel_requested: bool = False
+    stop_reason: Literal["timed_out", "cancelled"] | None = None
+
+    def check_deadline(self) -> None:
+        """Stop before new work even when an immediately completing await did not yield."""
+        if self.cancel_requested:
+            raise asyncio.CancelledError()
+        if (
+            self.deadline is not None
+            and asyncio.get_running_loop().time() >= self.deadline
+        ):
+            raise WorkflowDeadlineExceeded()
+
+    def timeout_result(self) -> RenameResult | BulkRenameResult:
+        """Recover the existing synchronous deadline result."""
+        return self.interrupted_result("timed_out")
+
+    def interrupted_result(
+        self, reason: Literal["timed_out", "cancelled"]
+    ) -> RenameResult | BulkRenameResult:
+        """Classify interrupted work and return only identities and results actually captured."""
+        self.stop_reason = reason
+        interruption = (
+            f"Timed out after {self.budget:g}s"
+            if reason == "timed_out"
+            else "Cancelled by request"
+        )
+        detail = f"{interruption} during {self.phase} [request_id={self.request_id}]"
+        if self.result is None:
+            if reason == "timed_out":
+                raise TimeoutError(detail)
+            raise RuntimeError(detail)
+        for ready in self.prepared:
+            item = ready.item
+            if ready.rename_issued and item.status != "renamed":
+                item.status = "verification_failed"
+                item.detail = (
+                    detail + "; Write outcome uncertain; inspect Ghidra before retrying"
+                )
+            elif ready.analysis_state == "incomplete":
+                item.status = "failed"
+                cause = "timeout" if reason == "timed_out" else "cancellation"
+                item.detail = f"Analysis incomplete due to {cause} during {ready.phase}"
+            if (
+                self.apply
+                and self.notes_enabled
+                and item.note_status == "not_attempted"
+            ):
+                item.note_detail = (
+                    "Deadline expired; no further note writes were started"
+                    if reason == "timed_out"
+                    else "Cancelled; no further note writes were started"
+                )
+                if ready is self.active and ready.phase == "notes":
+                    item.note_status = "failed"
+                    item.note_detail = (
+                        "Note persistence interrupted; inspect vault; outcome uncertain"
+                    )
+        if isinstance(self.result, RenameResult):
+            if (
+                self.active
+                and self.active.rename_issued
+                and self.result.status != "renamed"
+            ):
+                self.result.status = "verification_failed"
+                detail += "; Write outcome uncertain; inspect Ghidra before retrying"
+            self.result.detail = (self.result.detail + " " + detail).strip()
+            if self.active and self.active.item.note_detail:
+                self.result.detail += "; " + self.active.item.note_detail
+            return self.result
+        self.result.status, self.result.detail = "aborted", detail
+        self.result.items = [ready.item for ready in self.prepared]
+        last = self.after
+        for ready in self.prepared:
+            if not ready.processed or ready.item.status in {
+                "proposed",
+                "verification_failed",
+            }:
+                break
+            last = ready.target.address
+        if any(
+            ready.rename_issued and ready.item.status == "verification_failed"
+            for ready in self.prepared
+        ):
+            last = None
+        self.result.next_cursor = None
+        more = (
+            self.more
+            or len(self.prepared) < self.selected_count
+            or any(not ready.processed for ready in self.prepared)
+        )
+        return _finish_bulk(self.result, last, more)
+
+
+workflow_run: ContextVar[WorkflowRun | None] = ContextVar("workflow_run", default=None)
+
+
+class WorkflowDeadlineExceeded(asyncio.CancelledError):
+    """An owned deadline signal that per-target Exception handlers cannot swallow."""
+
+
+class _DeadlineNoteSession:
+    """Check the overall deadline before each optional vault operation, including writes."""
+
+    def __init__(self, session, run):
+        self.session, self.run = session, run
+
+    async def call_tool(self, *args, **kwargs):
+        self.run.check_deadline()
+        return await self.session.call_tool(*args, **kwargs)
+
+
+async def _write_attempt_note(
+    session: ClientSession,
+    obsidian_session: ClientSession | None,
+    vault_path: str | None,
+    binary_name: str,
+    ready: _RenameAttempt,
+    run: WorkflowRun,
+) -> None:
+    """Write confirmed analysis or a status-only note without weakening rename outcomes."""
+    if not vault_path:
+        return
+    run.check_deadline()
+    item = ready.item
+    if not obsidian_session:
+        item.note_status = "unavailable"
+        item.note_detail = "Obsidian unavailable; note was not written"
+        return
+    if ready.note_error:
+        item.note_status, item.note_detail = "failed", ready.note_error
+        return
+    attempt_phase = ready.phase
+    run.phase = ready.phase = "notes"
+    obsidian_session = _DeadlineNoteSession(obsidian_session, run)
+    try:
+        if item.status == "renamed":
+            await _write_analysis_note(
+                session,
+                obsidian_session,
+                vault_path,
+                binary_name,
+                ready.target.address,
+                ready.target.name,
+                item.observed_name or item.proposal.suggested_name,
+                ready.entry_point or ready.target.address,
+                ready.function,
+                item.proposal,
+                ready.existing_content,
+                ready.existing_path,
+                request_id=run.request_id,
+            )
+        else:
+            from .obsidian import write_workflow_status_note
+
+            await write_workflow_status_note(
+                obsidian_session,
+                vault_path,
+                binary_name,
+                ready.target.address,
+                ready.target.name,
+                run.request_id,
+                ready.analysis_state,
+                item.status,
+                attempt_phase if item.detail else "",
+                item.detail,
+            )
+        item.note_status = "written"
+        item.note_detail = ""
+    except Exception as exc:  # noqa: BLE001 - notes cannot invalidate a verified rename.
+        item.note_status = "failed"
+        item.note_detail = f"Obsidian note failed: {redact(str(exc))}"
+        logger.warning(
+            "workflow.obsidian_write_failed", extra={"error": redact(str(exc))}
+        )
 
 
 async def _prepare_bulk_target(
@@ -685,12 +945,9 @@ async def _prepare_bulk_target(
     binary_name: str,
     obsidian_session: ClientSession | None,
     vault_path: str | None,
-) -> _PreparedBulkRename:
+    prepared: _RenameAttempt,
+) -> _RenameAttempt:
     """Capture validated code and prior-note context without applying a rename."""
-    prepared = _PreparedBulkRename(
-        target,
-        BulkRenameItem(status="failed", address=target.address, old_name=target.name),
-    )
     try:
         with operation("bulk.prepare_target"):
             data = result_data(
@@ -727,21 +984,21 @@ async def _prepare_bulk_target(
             prepared.function = functions[0]
     except Exception as exc:  # noqa: BLE001 - one target must not stop the batch.
         prepared.item.detail = redact(str(exc))
+        prepared.analysis_state = "failed"
     return prepared
 
 
 async def _apply_bulk_target(
     session: ClientSession,
     binary_name: str,
-    prepared: _PreparedBulkRename,
-    obsidian_session: ClientSession | None,
-    vault_path: str | None,
+    prepared: _RenameAttempt,
+    run: WorkflowRun,
 ) -> None:
-    """Apply and verify one analyzed target, then preserve existing note behavior."""
+    """Apply and verify one analyzed target while retaining uncertain-write state."""
     target, item = prepared.target, prepared.item
     arguments = {"binary_name": binary_name, "name_or_address": target.address}
-    existing_content, existing_path = prepared.existing_content, prepared.existing_path
-    note_error = prepared.note_error
+    run.check_deadline()
+    run.phase = prepared.phase = "prewrite check"
     with operation("bulk.apply_target"):
         try:
             current = [
@@ -759,7 +1016,10 @@ async def _apply_bulk_target(
                 item.status = "unchanged"
                 item.observed_name = target.name
             else:
+                run.check_deadline()
                 item.status = "verification_failed"
+                prepared.rename_issued = True
+                run.phase = prepared.phase = "rename issuance"
                 try:
                     with operation("bulk.rename_function"):
                         receipt = RenameReceipt.model_validate(
@@ -773,6 +1033,7 @@ async def _apply_bulk_target(
                                 )
                             )
                         )
+                    run.phase = prepared.phase = "rename verification"
                     with operation("bulk.verify_rename"):
                         observed = [
                             symbol
@@ -804,38 +1065,6 @@ async def _apply_bulk_target(
                     )
         except Exception as exc:  # noqa: BLE001 - read/validation failure affects this target.
             item.detail = redact(str(exc))
-    if item.status == "renamed" and vault_path:
-        if not obsidian_session:
-            item.note_status = "unavailable"
-            item.note_detail = "Obsidian unavailable; note was not written"
-        elif note_error:
-            item.note_status = "failed"
-            item.note_detail = note_error
-        else:
-            try:
-                with operation("bulk.write_note"):
-                    await _write_analysis_note(
-                        session,
-                        obsidian_session,
-                        vault_path,
-                        binary_name,
-                        target.address,
-                        target.name,
-                        item.observed_name or item.proposal.suggested_name,
-                        target.address,
-                        prepared.function,
-                        item.proposal,
-                        existing_content,
-                        existing_path,
-                    )
-                item.note_status = "written"
-            except Exception as exc:  # noqa: BLE001 - verified rename remains valid.
-                item.note_status = "failed"
-                item.note_detail = f"Obsidian note failed: {redact(str(exc))}"
-                logger.warning(
-                    "workflow.obsidian_write_failed",
-                    extra={"error": redact(str(exc))},
-                )
 
 
 async def rename_all(
@@ -849,6 +1078,7 @@ async def rename_all(
     vault_path: str | None = None,
     *,
     analysis_programs: Sequence[RenameProgram] | None = None,
+    progress_callback: Callable[[int, int | None, str], Awaitable[None]] | None = None,
 ) -> BulkRenameResult:
     """Analyze a bounded batch, then apply and verify in address order."""
     if missing := BULK_REQUIRED_TOOLS - catalog.keys():
@@ -860,11 +1090,38 @@ async def rename_all(
         workers
     ):
         raise ValueError("Bulk analysis requires 1–5 independent programs")
+    run = workflow_run.get() or WorkflowRun()
+    run.apply, run.notes_enabled = apply, bool(vault_path)
+    run.phase = "discovery"
+    completed = 0
+    total = None
+    progress_lock = asyncio.Lock()
+
+    async def report(message: str) -> None:
+        # Concurrent analyses must deliver counters in completion order.
+        nonlocal completed
+        async with progress_lock:
+            completed += 1
+            if progress_callback is not None:
+                try:
+                    await progress_callback(completed, total, message)
+                except Exception:  # noqa: BLE001 - reporting must not affect writes.
+                    logger.warning("bulk.progress_unavailable")
+
+    await report("Discovering generic functions; discovery may scan the whole program")
     context = ProgramContext.model_validate(
         result_data(await session.call_tool("get_gui_context", {}))
     )
     binary_name = context.active_program
     after = _cursor_address(cursor, binary_name)
+    run.after = after
+    result = BulkRenameResult(
+        status="completed" if apply else "previewed",
+        binary_name=binary_name,
+        items=[],
+        counts={},
+    )
+    run.result = result
     with operation("bulk.discovery"):
         found = await _search_function_symbols(
             session, binary_name, GENERIC_FUNCTION_QUERY, page_size=1000
@@ -888,16 +1145,18 @@ async def rename_all(
         if after is None or address > after
     ]
     batch = targets[:limit]
-    result = BulkRenameResult(
-        status="completed" if apply else "previewed",
-        binary_name=binary_name,
-        items=[],
-        counts={},
+    run.more, run.selected_count = len(targets) > len(batch), len(batch)
+    # Counts completed work units, not a time estimate or successful renames.
+    total = 3 * len(batch) + 3
+    await report(
+        f"Selected {len(batch)} functions; preparing decompilations and note context"
     )
-    prepared: list[_PreparedBulkRename] = []
+    prepared = run.prepared
     last_address = after
     with operation("bulk.prepare"):
         for target in batch:
+            run.check_deadline()
+            run.phase = "preparation"
             try:
                 live = ProgramContext.model_validate(
                     result_data(await session.call_tool("get_gui_context", {}))
@@ -919,11 +1178,30 @@ async def rename_all(
                         break
                     result.items.append(ready.item)
                     last_address = ready.target.address
+                await report("Batch stopped: aborted")
                 return _finish_bulk(result, last_address, True)
-            prepared.append(
-                await _prepare_bulk_target(
-                    session, target, binary_name, obsidian_session, vault_path
-                )
+            ready = _RenameAttempt(
+                target,
+                BulkRenameItem(
+                    status="failed", address=target.address, old_name=target.name
+                ),
+            )
+            prepared.append(ready)
+            run.active = ready
+            await _prepare_bulk_target(
+                session, target, binary_name, obsidian_session, vault_path, ready
+            )
+            message = f"Prepared {len(prepared)} of {len(batch)} functions"
+            if len(prepared) == len(batch):
+                message += "; starting model analysis, which may take minutes"
+            await report(message)
+
+    skipped = 0
+    for ready in prepared:
+        if ready.function is None:
+            skipped += 1
+            await report(
+                f"Analysis skipped for {skipped} of {len(batch)} functions: preparation failed"
             )
 
     pending = iter(
@@ -932,9 +1210,14 @@ async def rename_all(
         if ready.function is not None
     )
 
+    analyzed = 0
+
     async def analyze(worker):
+        nonlocal analyzed
         # next() has no await: each worker claims one target and owns its predictor state.
         for index, ready in pending:
+            run.check_deadline()
+            ready.phase = "analysis"
             try:
                 with operation("bulk.analyze_target", target_index=index):
                     prediction = await worker.acall(
@@ -949,9 +1232,15 @@ async def rename_all(
                         ),
                     )
                     ready.item.proposal = Proposal.model_validate(prediction.proposal)
+                    ready.item.status = "proposed"
+                    ready.analysis_state = "complete"
             except Exception as exc:  # noqa: BLE001 - one analysis must not stop the batch.
                 ready.item.detail = redact(str(exc))
+                ready.analysis_state = "failed"
+            analyzed += 1
+            await report(f"Analyzed {analyzed} of {len(batch)} functions")
 
+    run.phase = "analysis"
     with operation("bulk.analysis", workers=len(workers)):
         # TaskGroup drains cancelled workers before the caller closes MCP sessions.
         async with asyncio.TaskGroup() as group:
@@ -960,7 +1249,12 @@ async def rename_all(
 
     with operation("bulk.application"):
         for index, ready in enumerate(prepared):
+            run.check_deadline()
+            run.active = ready
+            run.phase = "prewrite check"
             item = ready.item
+            if item.proposal is not None:
+                ready.phase = run.phase
             if apply:
                 try:
                     with operation("bulk.prewrite_check", target_index=index):
@@ -972,12 +1266,14 @@ async def rename_all(
                             "aborted",
                             "Active Ghidra program changed during bulk rename",
                         )
+                        await report("Batch stopped: aborted")
                         return _finish_bulk(result, last_address, True)
                 except Exception as exc:  # noqa: BLE001 - cannot safely continue writes.
                     result.status, result.detail = (
                         "aborted",
                         f"Could not verify active program: {redact(str(exc))}",
                     )
+                    await report("Batch stopped: aborted")
                     return _finish_bulk(result, last_address, True)
             if item.proposal is not None:
                 if not apply:
@@ -985,8 +1281,22 @@ async def rename_all(
                 else:
                     with operation("bulk.process_target", target_index=index):
                         await _apply_bulk_target(
-                            session, binary_name, ready, obsidian_session, vault_path
+                            session,
+                            binary_name,
+                            ready,
+                            run,
                         )
+            ready.processed = True
+            if apply:
+                with operation("bulk.write_note", target_index=index):
+                    await _write_attempt_note(
+                        session, obsidian_session, vault_path, binary_name, ready, run
+                    )
             result.items.append(item)
             last_address = ready.target.address
-    return _finish_bulk(result, last_address, len(targets) > len(batch))
+            await report(
+                f"Processed {index + 1} of {len(batch)} functions: {item.status}"
+            )
+    result = _finish_bulk(result, last_address, len(targets) > len(batch))
+    await report(f"Batch finished: {result.status}")
+    return result
