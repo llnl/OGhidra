@@ -15,6 +15,10 @@ from .vector_store import create_vector_store_from_docs
 logger = logging.getLogger("ollama-ghidra-bridge.cag.manager")
 
 
+def _is_paged(params: dict[str, Any]) -> bool:
+    return "offset" in params or "limit" in params
+
+
 class CAGManager:
     """
     Manager for Cache-Augmented Generation in the Ollama-GhidraMCP Bridge.
@@ -635,8 +639,8 @@ class CAGManager:
         if command_name == "get_current_function" and similar_count >= 3:
             return True, f"get_current_function called {similar_count} times recently - likely redundant"
 
-        # For decompile_function, check if we already have this function cached
-        if command_name == "decompile_function":
+        # Paged requests bypass this per-function cache; the bridge cache keys them by offset/limit.
+        if command_name == "decompile_function" and not _is_paged(params):
             func_identifier = params.get("name") or params.get("address", "current")
             if hasattr(self.session, "analysis_state") and func_identifier in self.session.analysis_state.functions_decompiled:
                 return True, f"Function '{func_identifier}' already decompiled in this session"
@@ -661,9 +665,13 @@ class CAGManager:
         if command_name == "decompile_function":
             func_identifier = params.get("name") or params.get("address", "current")
             for tool_exec in reversed(self.session.tool_executions):
-                if tool_exec.tool_name == "decompile_function" and (
-                    tool_exec.parameters.get("name") == func_identifier
-                    or tool_exec.parameters.get("address") == func_identifier
+                if (
+                    tool_exec.tool_name == "decompile_function"
+                    and not _is_paged(tool_exec.parameters)
+                    and (
+                        tool_exec.parameters.get("name") == func_identifier
+                        or tool_exec.parameters.get("address") == func_identifier
+                    )
                 ):
                     return tool_exec.result
 
@@ -814,7 +822,7 @@ class CAGManager:
         self.session.add_message("tool_result", result)
 
         # Update specific caches based on command type
-        if command_name == "decompile_function":
+        if command_name == "decompile_function" and not _is_paged(params):
             self.update_from_function_decompile(
                 address=params.get("address", "unknown"), name=params.get("name") or "current", decompiled_code=result
             )
@@ -868,8 +876,13 @@ class CAGManager:
                 if func_name.lower() in query.lower():
                     # Find the code in tool_executions
                     for tool_exec in reversed(self.session.tool_executions):
-                        if tool_exec.tool_name == "decompile_function" and (
-                            tool_exec.parameters.get("name") == func_name or tool_exec.parameters.get("address") == func_name
+                        if (
+                            tool_exec.tool_name == "decompile_function"
+                            and not _is_paged(tool_exec.parameters)
+                            and (
+                                tool_exec.parameters.get("name") == func_name
+                                or tool_exec.parameters.get("address") == func_name
+                            )
                         ):
                             code_tokens = len(tool_exec.result) // 4
                             if total_tokens + code_tokens <= token_limit:

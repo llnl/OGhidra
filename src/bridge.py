@@ -1866,10 +1866,11 @@ You can help analyze binary files by executing commands through GhidraMCP."""
         """
         # For functions, use name if available, otherwise use current function
         if command_name in ["decompile_function", "analyze_function"]:
+            page = "".join(f":{k}={params[k]}" for k in ("offset", "limit") if k in params)
             if params.get("name"):
-                return f"{command_name}:{params['name']}"
+                return f"{command_name}:{params['name']}{page}"
             elif params.get("address"):
-                return f"{command_name}:{params['address']}"
+                return f"{command_name}:{params['address']}{page}"
             else:
                 # For current function, we need to get the current function name/address
                 try:
@@ -1881,10 +1882,10 @@ You can help analyze binary files by executing commands through GhidraMCP."""
                         match = re.search(r"Function:\s*(\w+)", current_func)
                         if match:
                             func_name = match.group(1)
-                            return f"{command_name}:current:{func_name}"
+                            return f"{command_name}:current:{func_name}{page}"
                 except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
                     self.logger.warning(f"Failed to resolve current function for {command_name}: {e}")
-                return f"{command_name}:current"
+                return f"{command_name}:current{page}"
 
         elif command_name == "get_current_function":
             # For get_current_function, cache per session but allow invalidation
@@ -3169,10 +3170,15 @@ If investigation is incomplete or name is too generic, use EXECUTE to call tools
                                     )
 
                                     # Combine results
-                                    if isinstance(result, str) and isinstance(remaining_result, str):
+                                    # A cached first page comes back wrapped as {"result": ..., "source": ...}
+                                    first_page = result["result"] if isinstance(result, dict) else result
+                                    if isinstance(remaining_result, dict):
+                                        remaining_result = remaining_result.get("result")
+                                    if isinstance(first_page, str) and isinstance(remaining_result, str):
                                         # Remove header from continuation
                                         remaining_clean = re.sub(r"\[Total Lines:.*?\].*?\n", "", remaining_result, count=1)
-                                        result = result + "\n" + remaining_clean
+                                        combined = first_page + "\n" + remaining_clean
+                                        result = {**result, "result": combined} if isinstance(result, dict) else combined
                                         self.logger.info(
                                             f"[OK] Auto-continuation complete: Now showing all {total_lines} lines"
                                         )
