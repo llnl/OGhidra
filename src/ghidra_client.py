@@ -15,6 +15,8 @@ import httpx
 
 from src.config import GhidraMCPConfig
 
+_ADDRESS_IDENTIFIER = re.compile(r"0x[0-9a-f]+|FUN_[0-9a-f]+|[0-9a-f]{6,}", re.IGNORECASE)
+
 logger = logging.getLogger("ollama-ghidra-bridge.ghidra")
 
 
@@ -164,6 +166,11 @@ class AbstractGhidraClient(ABC):
             else:
                 pieces.append(f"\\x{codepoint & 0xFF:02x}")
         return "".join(pieces)
+
+    @staticmethod
+    def _is_address_identifier(name: str) -> bool:
+        """True for 0x-prefixed hex, FUN_<hex>, or bare hex of 6+ digits; False for symbol names like malloc."""
+        return bool(_ADDRESS_IDENTIFIER.fullmatch(name))
 
     @staticmethod
     def _normalize_addr(identifier: str) -> str:
@@ -1303,7 +1310,7 @@ class GhidraMCPClient(AbstractGhidraClient):
         return self._http_get_lines("xrefs_from", {"address": norm_addr, "offset": offset, "limit": limit})
 
     def get_function_xrefs(self, name: str, offset: int = 0, limit: int = 100):
-        if name.upper().startswith("0X") or name[:3].upper() == "FUN" or name.isalnum() and len(name) >= 6:
+        if self._is_address_identifier(name):
             return self.get_xrefs_to(name, offset=offset, limit=limit)
 
         offset, limit = self._get_offset_limit(offset, limit)
@@ -2716,7 +2723,7 @@ class PyGhidraClient(AbstractGhidraClient):
         if not name:
             return ["Error: 'name' parameter is required for function_xrefs"]
 
-        if name.upper().startswith("0X") or name[:3].upper() == "FUN" or name.isalnum() and len(name) >= 6:
+        if self._is_address_identifier(name):
             addr = self._normalize_addr(name)
             return self.get_xrefs_to(addr, offset=offset, limit=limit)
 
