@@ -606,9 +606,14 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _process_single_function_for_bulk_rename(self, function_index, full_function_string, enumeration_mode, total_functions):
+    def _process_single_function_for_bulk_rename(
+        self, function_index, full_function_string, enumeration_mode, total_functions, dry_run: bool = False
+    ):
         """
         Process a single function for bulk rename (designed for parallel execution).
+
+        When dry_run is True, AI suggestions are returned without renaming functions
+        in Ghidra or mutating bridge tracking state.
 
         Returns:
             dict with keys: 'success', 'result_type', 'function_data', 'error_msg'
@@ -617,7 +622,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
 
         result = {
             "success": False,
-            "result_type": None,  # 'renamed', 'enumerated', 'skipped', 'failed'
+            "result_type": None,  # 'renamed', 'proposed', 'enumerated', 'skipped', 'failed'
             "function_data": None,
             "error_msg": None,
             "function_name": None,
@@ -911,20 +916,23 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                             suggested_name = function_name
                             result["result_type"] = "enumerated"
                         elif suggested_name and is_generic_name:
-                            # Generic function with AI-suggested name - rename it
-                            try:
-                                rename_result = self.bridge.execute_command(
-                                    "rename_function", {"old_name": function_name, "new_name": suggested_name}
-                                )
-                                if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
-                                    result["error_msg"] = f"Rename failed: {rename_result}"
+                            # Generic function with AI-suggested name - rename it (or preview in dry run)
+                            if dry_run:
+                                result["result_type"] = "proposed"
+                            else:
+                                try:
+                                    rename_result = self.bridge.execute_command(
+                                        "rename_function", {"old_name": function_name, "new_name": suggested_name}
+                                    )
+                                    if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
+                                        result["error_msg"] = f"Rename failed: {rename_result}"
+                                        result["result_type"] = "failed"
+                                        return result
+                                    result["result_type"] = "renamed"
+                                except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
+                                    result["error_msg"] = f"Exception during rename: {e}"
                                     result["result_type"] = "failed"
                                     return result
-                                result["result_type"] = "renamed"
-                            except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
-                                result["error_msg"] = f"Exception during rename: {e}"
-                                result["result_type"] = "failed"
-                                return result
                         else:
                             # Generic function but AI didn't provide a name - still enumerate it
                             suggested_name = function_name
@@ -932,20 +940,23 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                     else:
                         # rename_only mode - only process generic names
                         if suggested_name and is_generic_name:
-                            # Perform rename
-                            try:
-                                rename_result = self.bridge.execute_command(
-                                    "rename_function", {"old_name": function_name, "new_name": suggested_name}
-                                )
-                                if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
-                                    result["error_msg"] = f"Rename failed: {rename_result}"
+                            if dry_run:
+                                result["result_type"] = "proposed"
+                            else:
+                                # Perform rename
+                                try:
+                                    rename_result = self.bridge.execute_command(
+                                        "rename_function", {"old_name": function_name, "new_name": suggested_name}
+                                    )
+                                    if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
+                                        result["error_msg"] = f"Rename failed: {rename_result}"
+                                        result["result_type"] = "failed"
+                                        return result
+                                    result["result_type"] = "renamed"
+                                except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
+                                    result["error_msg"] = f"Exception during rename: {e}"
                                     result["result_type"] = "failed"
                                     return result
-                                result["result_type"] = "renamed"
-                            except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
-                                result["error_msg"] = f"Exception during rename: {e}"
-                                result["result_type"] = "failed"
-                                return result
                         else:
                             result["error_msg"] = "Could not extract function name from AI response"
                             result["result_type"] = "failed"
@@ -1005,23 +1016,24 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                         "timestamp": time.time(),
                     }
 
-                    # Store in bridge (both formats for compatibility)
-                    # THREAD SAFETY: Acquire lock before writing to shared dictionaries
-                    if self.renamed_functions_panel and hasattr(self.renamed_functions_panel, "dict_lock"):
-                        with self.renamed_functions_panel.dict_lock:
+                    # Store in bridge (both formats for compatibility) — skip during dry run
+                    if not dry_run:
+                        # THREAD SAFETY: Acquire lock before writing to shared dictionaries
+                        if self.renamed_functions_panel and hasattr(self.renamed_functions_panel, "dict_lock"):
+                            with self.renamed_functions_panel.dict_lock:
+                                if function_summary and hasattr(self.bridge, "function_summaries"):
+                                    self.bridge.function_summaries[address] = function_summary
+
+                                # Store enhanced metadata in address mapping
+                                if hasattr(self.bridge, "function_address_mapping"):
+                                    self.bridge.function_address_mapping[address] = result["function_data"]
+                        else:
+                            # Fallback if no lock available (shouldn't happen)
                             if function_summary and hasattr(self.bridge, "function_summaries"):
                                 self.bridge.function_summaries[address] = function_summary
 
-                            # Store enhanced metadata in address mapping
                             if hasattr(self.bridge, "function_address_mapping"):
                                 self.bridge.function_address_mapping[address] = result["function_data"]
-                    else:
-                        # Fallback if no lock available (shouldn't happen)
-                        if function_summary and hasattr(self.bridge, "function_summaries"):
-                            self.bridge.function_summaries[address] = function_summary
-
-                        if hasattr(self.bridge, "function_address_mapping"):
-                            self.bridge.function_address_mapping[address] = result["function_data"]
 
                     result["success"] = True
                     return result
@@ -1445,12 +1457,22 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                         names.add(n)
         return addrs, names
 
-    def _run_bulk_rename_workflow(self, display_name: str, enumeration_mode: str = "rename_only", skip_analyzed: bool = False):
+    def _run_bulk_rename_workflow(
+        self,
+        display_name: str,
+        enumeration_mode: str = "rename_only",
+        skip_analyzed: bool = False,
+        dry_run: bool = False,
+    ):
         """Optimized bulk function analysis workflow with deferred RAG vector creation and batch processing.
 
         When skip_analyzed is True, functions already present from a loaded
         session (matched by address or name) are removed before processing, so
         the run — and its ETA — only cover functions that still need renaming.
+
+        When dry_run is True, AI name suggestions are collected and displayed
+        without renaming functions in Ghidra, mutating bridge state, creating
+        RAG vectors, or auto-saving a session.
         """
 
         def worker():
@@ -1461,18 +1483,26 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                 self.workflow_diagram.set_current_stage("planning")
 
                 # THREAD SAFETY: Set flag to prevent auto-refresh during batch operations
-                if self.renamed_functions_panel:
+                if self.renamed_functions_panel and not dry_run:
                     self.renamed_functions_panel.batch_operation_in_progress = True
 
                 # Performance tracking
                 start_time = time.time()
                 processed_functions_data = []  # Store all processed functions for batch RAG creation
+                proposed_candidates = []  # Store candidate renames collected during dry runs
                 batch_size = 50  # Process functions in batches for better performance
 
                 # Add initial message to response panel
-                self.response_panel.add_response(
-                    f"🚀 Smart Tool: {display_name}", f"Starting OPTIMIZED bulk function analysis with mode: {enumeration_mode}"
-                )
+                if dry_run:
+                    self.response_panel.add_response(
+                        f"Smart Tool: {display_name}",
+                        f"Starting DRY RUN bulk function analysis (no functions will be renamed) with mode: {enumeration_mode}",
+                    )
+                else:
+                    self.response_panel.add_response(
+                        f"🚀 Smart Tool: {display_name}",
+                        f"Starting OPTIMIZED bulk function analysis with mode: {enumeration_mode}",
+                    )
                 self.response_panel.add_response(
                     "⚡ Performance Enhancements",
                     f"• Batch processing (size: {batch_size})\n• Deferred RAG vector creation\n• Optimized AI prompts\n• Enhanced progress tracking",
@@ -1603,6 +1633,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                     # exit when the UI is closed.
 
                     successful_renames = 0
+                    proposed_renames = 0
                     failed_renames = 0
                     skipped_functions = 0
                     enumerated_functions = 0  # Functions analyzed but not renamed (for enumeration)
@@ -1618,6 +1649,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                                 full_function_string,
                                 enumeration_mode,
                                 total_functions,
+                                dry_run,
                             ): (i, full_function_string)
                             for i, full_function_string in enumerate(valid_functions, 1)
                         }
@@ -1685,25 +1717,44 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                                         except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
                                             logger.warning(f"Could not update UI panel: {e}")
 
+                                elif result["result_type"] == "proposed":
+                                    proposed_renames += 1
+                                    proposed_candidates.append(
+                                        {
+                                            "address": result["address"],
+                                            "old_name": result["function_name"],
+                                            "suggested_name": result["suggested_name"],
+                                        }
+                                    )
+                                    self.response_panel.add_response(
+                                        "Dry Run Candidate",
+                                        f"[DRY RUN] {result['function_name']} ({result['address']}) → {result['suggested_name']}",
+                                    )
+
                                 elif result["result_type"] == "enumerated":
                                     enumerated_functions += 1
-                                    self.response_panel.add_response("Success", f"✅ {result['function_name']} (analyzed)")
+                                    if dry_run:
+                                        self.response_panel.add_response(
+                                            "Dry Run", f"[DRY RUN] {result['function_name']} (analyzed, unchanged)"
+                                        )
+                                    else:
+                                        self.response_panel.add_response("Success", f"✅ {result['function_name']} (analyzed)")
 
-                                    # Add function data
-                                    if result["function_data"]:
-                                        processed_functions_data.append(result["function_data"])
+                                        # Add function data
+                                        if result["function_data"]:
+                                            processed_functions_data.append(result["function_data"])
 
-                                    # Add to UI panel
-                                    if self.renamed_functions_panel and result["function_data"]:
-                                        try:
-                                            self.renamed_functions_panel.add_function_with_summary(
-                                                address=result["address"],
-                                                old_name=result["function_name"],
-                                                new_name=result["suggested_name"],
-                                                summary=result["summary"],
-                                            )
-                                        except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
-                                            logger.warning(f"Could not update UI panel: {e}")
+                                        # Add to UI panel
+                                        if self.renamed_functions_panel and result["function_data"]:
+                                            try:
+                                                self.renamed_functions_panel.add_function_with_summary(
+                                                    address=result["address"],
+                                                    old_name=result["function_name"],
+                                                    new_name=result["suggested_name"],
+                                                    summary=result["summary"],
+                                                )
+                                            except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
+                                                logger.warning(f"Could not update UI panel: {e}")
 
                                 # Periodic progress updates (every 10 functions)
                                 if completed_count % 10 == 0:
@@ -1716,7 +1767,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                                     self.response_panel.add_response(
                                         "Progress",
                                         f"[INFO] Parallel Progress: {completed_count}/{total_functions} ({progress_pct:.1f}%) | "
-                                        + f"[OK] {successful_renames + enumerated_functions} processed | "
+                                        + f"[OK] {successful_renames + proposed_renames + enumerated_functions} processed | "
                                         + f"[ERR] {failed_renames} failed | "
                                         + f"[SKIP] {skipped_functions} skipped | "
                                         + f"[ETA] {remaining} left, ETA {eta_str}",
@@ -1728,7 +1779,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
 
                     # BATCH RAG VECTOR CREATION (Performance Optimization)
                     self.workflow_diagram.set_current_stage("analysis")
-                    if processed_functions_data:
+                    if processed_functions_data and not dry_run:
                         self.response_panel.add_response(
                             "📊 Vector Creation", "Starting RAG vector creation for all processed functions..."
                         )
@@ -1739,7 +1790,7 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
 
                     # Performance summary
                     total_time = time.time() - start_time
-                    avg_time_per_function = total_time / max(1, (successful_renames + enumerated_functions))
+                    avg_time_per_function = total_time / max(1, (successful_renames + proposed_renames + enumerated_functions))
 
                     # SKIP REASON SUMMARY
                     if skipped_functions > 0:
@@ -1758,106 +1809,140 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                             skip_reason_msg += f"**Tip:** {skipped_functions} functions were already renamed and were skipped."
                         self.response_panel.add_response("Skip Summary", skip_reason_msg)
 
-                    # AUTOMATIC SESSION SAVE
+                    # AUTOMATIC SESSION SAVE (skip on dry run)
+                    operation_type = {
+                        "rename_only": "BULK RENAME",
+                        "full_enumeration": "FULL ENUMERATION",
+                        "smart_enumeration": "SMART ENUMERATION",
+                    }.get(enumeration_mode, "BULK RENAME")
                     session_save_success = False
-                    try:
-                        self.response_panel.add_response("💾 Auto-Save", "Automatically saving session...")
+                    if not dry_run:
+                        try:
+                            self.response_panel.add_response("💾 Auto-Save", "Automatically saving session...")
 
-                        # Define operation type for session description
-                        operation_type = {
-                            "rename_only": "BULK RENAME",
-                            "full_enumeration": "FULL ENUMERATION",
-                            "smart_enumeration": "SMART ENUMERATION",
-                        }.get(enumeration_mode, "BULK RENAME")
+                            # Initialize session manager if not exists
+                            if not hasattr(self, "session_manager"):
+                                from src.enhanced_session_manager import (
+                                    EnhancedSessionManager,
+                                )
 
-                        # Initialize session manager if not exists
-                        if not hasattr(self, "session_manager"):
-                            from src.enhanced_session_manager import (
-                                EnhancedSessionManager,
+                                self.session_manager = EnhancedSessionManager()
+
+                            # Collect analyzed functions from the renamed functions panel
+                            analyzed_functions = {}
+                            if self.renamed_functions_panel and hasattr(self.renamed_functions_panel, "functions"):
+                                for addr, func_data in self.renamed_functions_panel.functions.items():
+                                    analyzed_functions[addr] = {
+                                        "address": addr,
+                                        "old_name": func_data.get("old_name", "Unknown"),
+                                        "new_name": func_data.get("new_name", "Unknown"),
+                                        "behavior_summary": func_data.get("summary", ""),
+                                        "timestamp": func_data.get("timestamp", time.time()),
+                                    }
+
+                            # Collect RAG vectors
+                            rag_vectors = []
+                            if (
+                                hasattr(self.bridge, "cag_manager")
+                                and self.bridge.cag_manager
+                                and hasattr(self.bridge.cag_manager, "vector_store")
+                                and self.bridge.cag_manager.vector_store
+                                and hasattr(self.bridge.cag_manager.vector_store, "documents")
+                            ):
+                                rag_vectors = self.bridge.cag_manager.vector_store.documents or []
+
+                            # Save session with auto-generated name
+                            auto_session_name = f"BulkRename_{enumeration_mode}_{int(time.time())}"
+
+                            # Always create a new session for bulk operations (don't reuse old sessions)
+                            # This ensures clean state and proper data persistence
+                            self.session_manager.create_session(
+                                session_name=auto_session_name,
+                                binary_path=getattr(self.bridge, "current_binary_path", "Unknown"),
+                                description=f"Auto-saved after {operation_type} operation",
                             )
 
-                            self.session_manager = EnhancedSessionManager()
+                            # Save the session data
+                            session_save_success = self.session_manager.save_current_session(
+                                analyzed_functions=analyzed_functions,
+                                rag_vectors=rag_vectors,
+                                performance_stats={
+                                    "total_functions": total_functions,
+                                    "successful_renames": successful_renames,
+                                    "enumerated_functions": enumerated_functions,
+                                    "failed_renames": failed_renames,
+                                    "skipped_functions": skipped_functions,
+                                    "total_time": total_time,
+                                    "avg_time_per_function": avg_time_per_function,
+                                    "rag_vectors_count": len(processed_functions_data),
+                                    "enumeration_mode": enumeration_mode,
+                                    "save_timestamp": time.time(),
+                                },
+                            )
 
-                        # Collect analyzed functions from the renamed functions panel
-                        analyzed_functions = {}
-                        if self.renamed_functions_panel and hasattr(self.renamed_functions_panel, "functions"):
-                            for addr, func_data in self.renamed_functions_panel.functions.items():
-                                analyzed_functions[addr] = {
-                                    "address": addr,
-                                    "old_name": func_data.get("old_name", "Unknown"),
-                                    "new_name": func_data.get("new_name", "Unknown"),
-                                    "behavior_summary": func_data.get("summary", ""),
-                                    "timestamp": func_data.get("timestamp", time.time()),
-                                }
+                            if session_save_success:
+                                self.response_panel.add_response(
+                                    "✅ Auto-Save Complete",
+                                    f"Session automatically saved as '{auto_session_name}'\n"
+                                    + f"• {len(analyzed_functions)} analyzed functions\n"
+                                    + f"• {len(rag_vectors)} RAG vectors",
+                                )
+                            else:
+                                self.response_panel.add_response(
+                                    "Auto-Save Warning", "Session save attempted but may have failed. Check logs for details."
+                                )
 
-                        # Collect RAG vectors
-                        rag_vectors = []
-                        if (
-                            hasattr(self.bridge, "cag_manager")
-                            and self.bridge.cag_manager
-                            and hasattr(self.bridge.cag_manager, "vector_store")
-                            and self.bridge.cag_manager.vector_store
-                            and hasattr(self.bridge.cag_manager.vector_store, "documents")
-                        ):
-                            rag_vectors = self.bridge.cag_manager.vector_store.documents or []
-
-                        # Save session with auto-generated name
-                        auto_session_name = f"BulkRename_{enumeration_mode}_{int(time.time())}"
-
-                        # Always create a new session for bulk operations (don't reuse old sessions)
-                        # This ensures clean state and proper data persistence
-                        self.session_manager.create_session(
-                            session_name=auto_session_name,
-                            binary_path=getattr(self.bridge, "current_binary_path", "Unknown"),
-                            description=f"Auto-saved after {operation_type} operation",
-                        )
-
-                        # Save the session data
-                        session_save_success = self.session_manager.save_current_session(
-                            analyzed_functions=analyzed_functions,
-                            rag_vectors=rag_vectors,
-                            performance_stats={
-                                "total_functions": total_functions,
-                                "successful_renames": successful_renames,
-                                "enumerated_functions": enumerated_functions,
-                                "failed_renames": failed_renames,
-                                "skipped_functions": skipped_functions,
-                                "total_time": total_time,
-                                "avg_time_per_function": avg_time_per_function,
-                                "rag_vectors_count": len(processed_functions_data),
-                                "enumeration_mode": enumeration_mode,
-                                "save_timestamp": time.time(),
-                            },
-                        )
-
-                        if session_save_success:
+                        except Exception as save_error:  # noqa: BLE001 intentional defensive recovery boundary
                             self.response_panel.add_response(
-                                "✅ Auto-Save Complete",
-                                f"Session automatically saved as '{auto_session_name}'\n"
-                                + f"• {len(analyzed_functions)} analyzed functions\n"
-                                + f"• {len(rag_vectors)} RAG vectors",
+                                "Auto-Save Error",
+                                f"Could not automatically save session: {save_error}\n"
+                                + "You can manually save via File > Save Session",
                             )
-                        else:
-                            self.response_panel.add_response(
-                                "Auto-Save Warning", "Session save attempted but may have failed. Check logs for details."
-                            )
+                            logger.error(f"Auto-save error: {save_error}")
+                            import traceback
 
-                    except Exception as save_error:  # noqa: BLE001 intentional defensive recovery boundary
-                        self.response_panel.add_response(
-                            "Auto-Save Error",
-                            f"Could not automatically save session: {save_error}\n"
-                            + "You can manually save via File > Save Session",
-                        )
-                        logger.error(f"Auto-save error: {save_error}")
-                        import traceback
-
-                        logger.error(traceback.format_exc())
+                            logger.error(traceback.format_exc())
 
                     # Get cache statistics
                     cache_stats = self._get_cache_stats()
 
                     # Final summary with performance metrics
-                    summary_msg = f"""
+                    if dry_run:
+                        if proposed_candidates:
+                            candidates_block = "\n".join(
+                                f"• {c['old_name']} ({c['address']}) → {c['suggested_name']}" for c in proposed_candidates
+                            )
+                        else:
+                            candidates_block = "• None"
+                        summary_msg = f"""
+{operation_type} DRY RUN COMPLETE
+
+Summary:
+• Total functions found: {total_functions}
+• Proposed renames: {proposed_renames}
+• Analyzed (unchanged): {enumerated_functions}
+• Failed to process: {failed_renames}
+• Skipped: {skipped_functions}
+
+Candidate Renames:
+{candidates_block}
+
+Performance:
+• Total processing time: {total_time:.1f} seconds
+• Average time per function: {avg_time_per_function:.2f} seconds
+• Parallel workers: {max_workers}
+
+Decompilation Cache Stats:
+• Cache hits: {cache_stats["hits"]} ({cache_stats["hit_rate_pct"]:.1f}% hit rate)
+• Cache misses: {cache_stats["misses"]}
+• Total requests: {cache_stats["total_requests"]}
+• Ghidra calls saved: {cache_stats["hits"]}
+
+Mode: {enumeration_mode.replace("_", " ").title()} (Dry Run)
+No functions were renamed in Ghidra, no session was saved, and no RAG vectors were created.
+"""
+                    else:
+                        summary_msg = f"""
 🎉 {operation_type} OPERATION COMPLETE 🎉
 
 📊 Summary:
@@ -2191,9 +2276,17 @@ Choose your enumeration strategy:"""
             text=f"Skip functions already analyzed in the loaded session ({analyzed_count} found)",
             variable=skip_analyzed_var,
         )
-        skip_check.pack(anchor="w", pady=(0, 15))
+        skip_check.pack(anchor="w", pady=(0, 8))
         if analyzed_count == 0:
             skip_check.configure(state="disabled")
+
+        dry_run_var = tk.BooleanVar(value=False)
+        dry_run_check = ttk.Checkbutton(
+            main_frame,
+            text="Dry run (list candidate names without renaming functions)",
+            variable=dry_run_var,
+        )
+        dry_run_check.pack(anchor="w", pady=(0, 15))
 
         # Buttons
         button_frame = ttk.Frame(main_frame)
@@ -2201,11 +2294,13 @@ Choose your enumeration strategy:"""
 
         selected_mode = None
         selected_skip = False
+        selected_dry_run = False
 
         def confirm_enumeration():
-            nonlocal selected_mode, selected_skip
+            nonlocal selected_mode, selected_skip, selected_dry_run
             selected_mode = enumeration_var.get()
             selected_skip = skip_analyzed_var.get()
+            selected_dry_run = dry_run_var.get()
             enumeration_dialog.destroy()
 
         def cancel_enumeration():
@@ -2220,8 +2315,14 @@ Choose your enumeration strategy:"""
         if selected_mode is None:
             return  # User cancelled
 
+        display_name = "Rename All Functions (Dry Run)" if selected_dry_run else "Rename All Functions"
         # Start the bulk rename workflow with selected enumeration mode
-        self._run_bulk_rename_workflow("Rename All Functions", enumeration_mode=selected_mode, skip_analyzed=selected_skip)
+        self._run_bulk_rename_workflow(
+            display_name,
+            enumeration_mode=selected_mode,
+            skip_analyzed=selected_skip,
+            dry_run=selected_dry_run,
+        )
 
     def _analyze_imports(self):
         """Analyze imports using hardcoded workflow."""
