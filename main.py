@@ -320,7 +320,7 @@ def run_interactive_mode(bridge: Bridge, config: BridgeConfig):
                 print("  health                            - Check API health and vector store status")
                 print("\nAnalysis Commands:")
                 print("  analyze-function [address]        - Analyze current function or specified address")
-                print("  enumerate-binary                  - Full enumeration: analyze + rename all functions, load vectors")
+                print("  enumerate-binary [--dry-run]      - Full enumeration: analyze + rename all functions, load vectors")
                 print("  review-session                    - Ask a query about the current session's interactions")
                 print("\nAdvanced Commands (hidden from prompt):")
                 print("  vector-store                      - Display detailed vector store information")
@@ -683,16 +683,26 @@ Tool Output:
                     current_session_log.append(f"=== Error in analyze-function shortcut: {e} ===\\n")
                 continue  # Keep continue for now, as this block is self-contained for analysis
 
-            elif user_input.lower() == "enumerate-binary":
+            elif user_input.strip().lower() in ("enumerate-binary", "enumerate-binary --dry-run"):
+                dry_run = "--dry-run" in user_input.lower()
                 # Perform full binary enumeration: rename all functions + load vectors
-                print("\n=== Enumerate Binary Workflow ===")
-                print("This will perform the following operations:")
-                print("1. Decompile all functions in the binary")
-                print("2. Gather caller/callee context for each function")
-                print("3. Analyze each function with AI using contextual information")
-                print("4. Rename functions with generic names (FUN_, sub_, etc.) based on AI suggestions")
-                print("5. Load all analyzed functions into the vector store for RAG queries")
-                print("\nℹ️  Functions with descriptive names will be analyzed but NOT renamed.")
+                if dry_run:
+                    print("\n=== Enumerate Binary Workflow (Dry Run) ===")
+                    print("This will analyze functions and print suggested renames without changing Ghidra:")
+                    print("1. Decompile all functions in the binary")
+                    print("2. Gather caller/callee context for each function")
+                    print("3. Analyze each function with AI using contextual information")
+                    print("4. List candidate renames for generic names (FUN_, sub_, etc.) without applying them")
+                    print("\nℹ️  No functions will be renamed and no vectors will be loaded.")
+                else:
+                    print("\n=== Enumerate Binary Workflow ===")
+                    print("This will perform the following operations:")
+                    print("1. Decompile all functions in the binary")
+                    print("2. Gather caller/callee context for each function")
+                    print("3. Analyze each function with AI using contextual information")
+                    print("4. Rename functions with generic names (FUN_, sub_, etc.) based on AI suggestions")
+                    print("5. Load all analyzed functions into the vector store for RAG queries")
+                    print("\nℹ️  Functions with descriptive names will be analyzed but NOT renamed.")
                 print("⚠️  This may take considerable time depending on the number of functions.")
                 print("    Expect ~3-8 seconds per function (includes context gathering).")
 
@@ -728,6 +738,7 @@ Tool Output:
                     successful_enumerations = 0
                     failed_enumerations = 0
                     processed_functions_data = []
+                    proposed_renames = []
 
                     for i, full_function_string in enumerate(valid_functions, 1):
                         try:
@@ -1007,39 +1018,48 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                                 final_name = function_name
                                 if suggested_name and is_generic_name:
                                     print(f"  📝 Extracted name: {suggested_name}")
+                                    if dry_run:
+                                        print(f"  [DRY RUN] Would rename: {function_name} → {suggested_name}")
+                                        proposed_renames.append(
+                                            {
+                                                "address": address,
+                                                "old_name": function_name,
+                                                "suggested_name": suggested_name,
+                                            }
+                                        )
+                                    else:
+                                        # Perform the rename using bridge. Use the
+                                        # address-based rename tool so this works
+                                        # consistently for both MCP and pyGhidra
+                                        # backends.
+                                        try:
+                                            from src.bridge import Bridge
 
-                                    # Perform the rename using bridge. Use the
-                                    # address-based rename tool so this works
-                                    # consistently for both MCP and pyGhidra
-                                    # backends.
-                                    try:
-                                        from src.bridge import Bridge
+                                            if hasattr(bridge, "execute_command"):
+                                                rename_result = bridge.execute_command(
+                                                    "rename_function_by_address",
+                                                    {
+                                                        "function_address": address,
+                                                        "new_name": suggested_name,
+                                                    },
+                                                )
+                                            else:
+                                                # Fallback to direct ghidra call
+                                                rename_result = bridge.ghidra.rename_function_by_address(
+                                                    function_address=address,
+                                                    new_name=suggested_name,
+                                                )
 
-                                        if hasattr(bridge, "execute_command"):
-                                            rename_result = bridge.execute_command(
-                                                "rename_function_by_address",
-                                                {
-                                                    "function_address": address,
-                                                    "new_name": suggested_name,
-                                                },
-                                            )
-                                        else:
-                                            # Fallback to direct ghidra call
-                                            rename_result = bridge.ghidra.rename_function_by_address(
-                                                function_address=address,
-                                                new_name=suggested_name,
-                                            )
-
-                                        if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
-                                            print(f"  ⚠ Rename failed: {rename_result}")
+                                            if isinstance(rename_result, str) and rename_result.lower().startswith("error:"):
+                                                print(f"  ⚠ Rename failed: {rename_result}")
+                                                print(f"  ℹ️  Keeping original name: {function_name}")
+                                            else:
+                                                print(f"  ✅ Renamed: {function_name} → {suggested_name}")
+                                                final_name = suggested_name
+                                        except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
+                                            print(f"  ⚠ Rename exception: {e}")
                                             print(f"  ℹ️  Keeping original name: {function_name}")
-                                        else:
-                                            print(f"  ✅ Renamed: {function_name} → {suggested_name}")
-                                            final_name = suggested_name
-                                    except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
-                                        print(f"  ⚠ Rename exception: {e}")
-                                        print(f"  ℹ️  Keeping original name: {function_name}")
-                                        bridge.logger.warning(f"Failed to rename {function_name}: {e}")
+                                            bridge.logger.warning(f"Failed to rename {function_name}: {e}")
                                 elif suggested_name and not is_generic_name:
                                     print(
                                         f"  ℹ️  Already has descriptive name: {function_name} (AI suggested: {suggested_name})"
@@ -1048,8 +1068,8 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                                     print("  ⚠ Could not extract function name from AI response")
                                     print(f"  ℹ️  Keeping original name: {function_name}")
 
-                                # Store function summary
-                                if hasattr(bridge, "function_summaries"):
+                                # Store function summary (skip on dry run)
+                                if not dry_run and hasattr(bridge, "function_summaries"):
                                     bridge.function_summaries[address] = function_summary
 
                                 # Store for vector creation (use final name after rename)
@@ -1084,124 +1104,146 @@ CRITICAL: You MUST include all four sections with the exact headers shown above.
                     )
 
                     # Step 3: Load vectors
-                    print(f"\n[Step 3] Loading {len(processed_functions_data)} functions into vector store...")
-
-                    if not processed_functions_data:
-                        print("  No functions to load into vectors.")
+                    if dry_run:
+                        print("\n[Step 3] Skipping vector store loading (dry run).")
                     else:
-                        # Check if CAG/RAG is available
-                        if not (
-                            hasattr(bridge, "enable_cag")
-                            and bridge.enable_cag
-                            and hasattr(bridge, "cag_manager")
-                            and bridge.cag_manager
-                        ):
-                            print("  ⚠ RAG system is not enabled. Vector loading skipped.")
-                            print("  Enable CAG in configuration to use vector operations.")
+                        print(f"\n[Step 3] Loading {len(processed_functions_data)} functions into vector store...")
+
+                        if not processed_functions_data:
+                            print("  No functions to load into vectors.")
                         else:
-                            try:
-                                vectors_loaded = 0
-                                vectors_failed = 0
+                            # Check if CAG/RAG is available
+                            if not (
+                                hasattr(bridge, "enable_cag")
+                                and bridge.enable_cag
+                                and hasattr(bridge, "cag_manager")
+                                and bridge.cag_manager
+                            ):
+                                print("  ⚠ RAG system is not enabled. Vector loading skipped.")
+                                print("  Enable CAG in configuration to use vector operations.")
+                            else:
+                                try:
+                                    vectors_loaded = 0
+                                    vectors_failed = 0
 
-                                # Import necessary modules
-                                import numpy as np
+                                    # Import necessary modules
+                                    import numpy as np
 
-                                from src.bridge import Bridge
+                                    from src.bridge import Bridge
 
-                                # Test Ollama embeddings availability
-                                test_embeddings = Bridge.get_ollama_embeddings(["test"])
-                                if not test_embeddings:
-                                    print("  ⚠ Ollama embedding model (nomic-embed-text) not available.")
-                                    print("  Please run: ollama pull nomic-embed-text")
-                                else:
-                                    print("  ✓ Ollama embeddings available")
+                                    # Test Ollama embeddings availability
+                                    test_embeddings = Bridge.get_ollama_embeddings(["test"])
+                                    if not test_embeddings:
+                                        print("  ⚠ Ollama embedding model (nomic-embed-text) not available.")
+                                        print("  Please run: ollama pull nomic-embed-text")
+                                    else:
+                                        print("  ✓ Ollama embeddings available")
 
-                                    # Process in batches
-                                    BATCH_SIZE = 50
-                                    num_batches = (len(processed_functions_data) + BATCH_SIZE - 1) // BATCH_SIZE
+                                        # Process in batches
+                                        BATCH_SIZE = 50
+                                        num_batches = (len(processed_functions_data) + BATCH_SIZE - 1) // BATCH_SIZE
 
-                                    for batch_num in range(num_batches):
-                                        batch_start = batch_num * BATCH_SIZE
-                                        batch_end = min(batch_start + BATCH_SIZE, len(processed_functions_data))
-                                        batch = processed_functions_data[batch_start:batch_end]
+                                        for batch_num in range(num_batches):
+                                            batch_start = batch_num * BATCH_SIZE
+                                            batch_end = min(batch_start + BATCH_SIZE, len(processed_functions_data))
+                                            batch = processed_functions_data[batch_start:batch_end]
 
-                                        print(f"  Processing batch {batch_num + 1}/{num_batches}...")
+                                            print(f"  Processing batch {batch_num + 1}/{num_batches}...")
 
-                                        # Generate embeddings for batch
-                                        batch_texts = [func["summary"] for func in batch]
-                                        batch_embeddings_list = Bridge.get_ollama_embeddings(batch_texts)
+                                            # Generate embeddings for batch
+                                            batch_texts = [func["summary"] for func in batch]
+                                            batch_embeddings_list = Bridge.get_ollama_embeddings(batch_texts)
 
-                                        if not batch_embeddings_list:
-                                            print(f"    ⚠ Failed to generate embeddings for batch {batch_num + 1}")
-                                            vectors_failed += len(batch)
-                                            continue
+                                            if not batch_embeddings_list:
+                                                print(f"    ⚠ Failed to generate embeddings for batch {batch_num + 1}")
+                                                vectors_failed += len(batch)
+                                                continue
 
-                                        # Convert to numpy arrays
-                                        batch_embeddings = [np.array(emb) for emb in batch_embeddings_list]
+                                            # Convert to numpy arrays
+                                            batch_embeddings = [np.array(emb) for emb in batch_embeddings_list]
 
-                                        # Add to vector store
-                                        for func_data, embedding in zip(batch, batch_embeddings):
-                                            try:
-                                                # Create function document
-                                                function_doc = {
-                                                    "text": f"Function: {func_data['new_name']}\\nOriginal: {func_data['old_name']}\\nAddress: {func_data['address']}\\nBehavior: {func_data['summary']}",
-                                                    "type": "function_analysis",
-                                                    "name": func_data["new_name"],
-                                                    "metadata": {
-                                                        "address": func_data["address"],
-                                                        "old_name": func_data["old_name"],
-                                                        "new_name": func_data["new_name"],
-                                                    },
-                                                }
+                                            # Add to vector store
+                                            for func_data, embedding in zip(batch, batch_embeddings):
+                                                try:
+                                                    # Create function document
+                                                    function_doc = {
+                                                        "text": f"Function: {func_data['new_name']}\\nOriginal: {func_data['old_name']}\\nAddress: {func_data['address']}\\nBehavior: {func_data['summary']}",
+                                                        "type": "function_analysis",
+                                                        "name": func_data["new_name"],
+                                                        "metadata": {
+                                                            "address": func_data["address"],
+                                                            "old_name": func_data["old_name"],
+                                                            "new_name": func_data["new_name"],
+                                                        },
+                                                    }
 
-                                                # Add to vector store
-                                                vector_store = bridge.cag_manager.vector_store
-                                                if vector_store:
-                                                    vector_store.documents.append(function_doc)
+                                                    # Add to vector store
+                                                    vector_store = bridge.cag_manager.vector_store
+                                                    if vector_store:
+                                                        vector_store.documents.append(function_doc)
 
-                                                    # Add embedding
-                                                    if isinstance(vector_store.embeddings, list):
-                                                        vector_store.embeddings.append(embedding)
-                                                    else:
-                                                        if len(vector_store.embeddings) == 0:
-                                                            vector_store.embeddings = [embedding]
+                                                        # Add embedding
+                                                        if isinstance(vector_store.embeddings, list):
+                                                            vector_store.embeddings.append(embedding)
                                                         else:
-                                                            vector_store.embeddings = np.vstack(
-                                                                [vector_store.embeddings, embedding.reshape(1, -1)]
-                                                            )
+                                                            if len(vector_store.embeddings) == 0:
+                                                                vector_store.embeddings = [embedding]
+                                                            else:
+                                                                vector_store.embeddings = np.vstack(
+                                                                    [vector_store.embeddings, embedding.reshape(1, -1)]
+                                                                )
 
-                                                    vectors_loaded += 1
-                                            except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
-                                                bridge.logger.warning(
-                                                    f"Failed to add {func_data['new_name']} to vector store: {e}"
-                                                )
-                                                vectors_failed += 1
+                                                        vectors_loaded += 1
+                                                except Exception as e:  # noqa: BLE001 intentional defensive recovery boundary
+                                                    bridge.logger.warning(
+                                                        f"Failed to add {func_data['new_name']} to vector store: {e}"
+                                                    )
+                                                    vectors_failed += 1
 
-                                    print(f"  ✓ Loaded {vectors_loaded} vectors into store")
-                                    if vectors_failed > 0:
-                                        print(f"  ⚠ Failed to load {vectors_failed} vectors")
+                                        print(f"  ✓ Loaded {vectors_loaded} vectors into store")
+                                        if vectors_failed > 0:
+                                            print(f"  ⚠ Failed to load {vectors_failed} vectors")
 
-                            except Exception as e:
-                                print(f"  ✗ Error loading vectors: {e}")
-                                bridge.logger.exception("Error loading vectors")
+                                except Exception as e:
+                                    print(f"  ✗ Error loading vectors: {e}")
+                                    bridge.logger.exception("Error loading vectors")
 
                     # Final summary
                     total_time = time.time() - start_time
                     avg_time = total_time / max(1, successful_enumerations)
                     print("\n" + "=" * 60)
-                    print("🎉 BINARY ENUMERATION COMPLETE 🎉")
-                    print("=" * 60)
-                    print("📊 Summary:")
-                    print(f"  • Total functions: {total_functions}")
-                    print(f"  • Successfully processed: {successful_enumerations}")
-                    print(f"  • Failed: {failed_enumerations}")
-                    print(f"  • Vectors loaded: {vectors_loaded if 'vectors_loaded' in locals() else 0}")
-                    print("⚡ Performance:")
-                    print(f"  • Total time: {total_time:.1f}s")
-                    print(f"  • Average per function: {avg_time:.2f}s")
-                    print("\nℹ️  Functions with generic names (FUN_, sub_, etc.) were renamed.")
-                    print("ℹ️  Functions with descriptive names were analyzed but kept their original names.")
-                    print("ℹ️  All analyses are available in the vector store for enhanced queries.")
+                    if dry_run:
+                        print("BINARY ENUMERATION DRY RUN COMPLETE")
+                        print("=" * 60)
+                        print("Summary:")
+                        print(f"  • Total functions: {total_functions}")
+                        print(f"  • Successfully processed: {successful_enumerations}")
+                        print(f"  • Proposed renames: {len(proposed_renames)}")
+                        print(f"  • Failed: {failed_enumerations}")
+                        print("\nCandidate Renames:")
+                        if proposed_renames:
+                            for candidate in proposed_renames:
+                                print(f"  • {candidate['old_name']} ({candidate['address']}) → {candidate['suggested_name']}")
+                        else:
+                            print("  • None")
+                        print("\nPerformance:")
+                        print(f"  • Total time: {total_time:.1f}s")
+                        print(f"  • Average per function: {avg_time:.2f}s")
+                        print("\nℹ️  No functions were renamed and no vectors were loaded.")
+                    else:
+                        print("🎉 BINARY ENUMERATION COMPLETE 🎉")
+                        print("=" * 60)
+                        print("📊 Summary:")
+                        print(f"  • Total functions: {total_functions}")
+                        print(f"  • Successfully processed: {successful_enumerations}")
+                        print(f"  • Failed: {failed_enumerations}")
+                        print(f"  • Vectors loaded: {vectors_loaded if 'vectors_loaded' in locals() else 0}")
+                        print("⚡ Performance:")
+                        print(f"  • Total time: {total_time:.1f}s")
+                        print(f"  • Average per function: {avg_time:.2f}s")
+                        print("\nℹ️  Functions with generic names (FUN_, sub_, etc.) were renamed.")
+                        print("ℹ️  Functions with descriptive names were analyzed but kept their original names.")
+                        print("ℹ️  All analyses are available in the vector store for enhanced queries.")
                     print("=" * 60 + "\n")
 
                 except Exception as e:
