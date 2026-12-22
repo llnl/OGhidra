@@ -1086,10 +1086,10 @@ async def rename_all(
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 25:
         raise ValueError("limit must be between 1 and 25")
     workers = list(analysis_programs) if analysis_programs is not None else [program]
-    if not 1 <= len(workers) <= 5 or len({id(worker) for worker in workers}) != len(
+    if not 1 <= len(workers) <= 25 or len({id(worker) for worker in workers}) != len(
         workers
     ):
-        raise ValueError("Bulk analysis requires 1–5 independent programs")
+        raise ValueError("Bulk analysis requires 1–25 independent programs")
     run = workflow_run.get() or WorkflowRun()
     run.apply, run.notes_enabled = apply, bool(vault_path)
     run.phase = "discovery"

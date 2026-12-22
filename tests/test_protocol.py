@@ -15,9 +15,11 @@ from oghidra_workflows.config import AppConfig
 from oghidra_workflows.workflow import GatherEvidence, rename_all
 
 
-@pytest.mark.parametrize("workers", [2, 4, 5])
+@pytest.mark.parametrize(
+    "workers,limit", [(2, 5), (4, 5), (5, 5), (6, 6), (25, 5), (25, 25)]
+)
 async def test_bulk_server_creates_independent_compiled_predictors(
-    monkeypatch, workers
+    monkeypatch, workers, limit
 ):
     constructed = []
     loaded = []
@@ -40,7 +42,7 @@ async def test_bulk_server_creates_independent_compiled_predictors(
     async def fake_rename_all(session, catalog, program, **kwargs):
         assert program is constructed[0]
         assert kwargs["analysis_programs"] == constructed
-        assert len({id(worker) for worker in constructed}) == workers
+        assert len({id(worker) for worker in constructed}) == min(workers, limit)
         return SimpleNamespace(status="previewed", detail="", counts={})
 
     monkeypatch.setattr(server, "RenameProgram", Program)
@@ -56,7 +58,7 @@ async def test_bulk_server_creates_independent_compiled_predictors(
         }
     )
     tool = server.build_server(config)._tool_manager._tools["rename_all_functions"]
-    await tool.run({})
+    await tool.run({"limit": limit})
     assert loaded == [(worker, "fixture.json") for worker in constructed]
 
 

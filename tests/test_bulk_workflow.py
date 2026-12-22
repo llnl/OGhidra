@@ -244,9 +244,10 @@ async def test_empty_batch_progress_finishes_without_writes():
     assert not any(name == "rename_function" for name, _ in session.calls)
 
 
-@pytest.mark.parametrize("workers", [2, 4, 5])
+@pytest.mark.parametrize("workers", [2, 4, 5, 6, 25])
 async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers):
-    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(5)])
+    batch_size = max(5, workers)
+    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(batch_size)])
     release = asyncio.Event()
     saturated = asyncio.Event()
     active = 0
@@ -289,6 +290,7 @@ async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers)
             CATALOG,
             programs[0],
             apply=True,
+            limit=batch_size,
             analysis_programs=programs,
             progress_callback=report,
         )
@@ -296,20 +298,22 @@ async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers)
     try:
         await asyncio.wait_for(saturated.wait(), 2)
         assert not any(name == "rename_function" for name, _ in session.calls)
-        assert sum(name == "decompile_function" for name, _ in session.calls) == 5
-        assert progress_events[-1].startswith("Prepared 5 of 5")
+        assert (
+            sum(name == "decompile_function" for name, _ in session.calls) == batch_size
+        )
+        assert progress_events[-1].startswith(f"Prepared {batch_size} of {batch_size}")
     finally:
         release.set()
         result = await task
     assert peak == workers
-    assert len(finished) == 5
+    assert len(finished) == batch_size
     assert finished[0] != "00000000"
-    assert [item.status for item in result.items] == ["renamed"] * 5
+    assert [item.status for item in result.items] == ["renamed"] * batch_size
     assert [
         args["name_or_address"]
         for name, args in session.calls
         if name == "rename_function"
-    ] == [f"{i:08X}" for i in range(5)]
+    ] == [f"{i:08X}" for i in range(batch_size)]
 
 
 async def test_bulk_cancellation_drains_analysis_workers_without_writes():
@@ -361,7 +365,7 @@ async def test_independent_dspy_workers_preserve_typed_conservative_proposals(wo
     assert not any(name == "rename_function" for name, _ in session.calls)
 
 
-@pytest.mark.parametrize("workers", [0, 6])
+@pytest.mark.parametrize("workers", [0, 26])
 async def test_invalid_worker_counts_are_rejected_before_ghidra_calls(workers):
     session = Session([])
     with pytest.raises(ValueError, match="independent programs"):

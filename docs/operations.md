@@ -206,10 +206,19 @@ or sub-agent launching is involved.
 
 Set `bulk_analysis_concurrency: 2` in the workflow configuration to overlap
 model analysis requests, then restart the MCP server. This setting accepts
-1–5 and defaults to 1. Each worker has an independent DSPy predictor; Ghidra
-calls, including evidence-tool calls, remain serialized. Endpoint capacity
+1–25 and defaults to 1; the cap matches the maximum batch size of 25 functions.
+The server creates `min(bulk_analysis_concurrency, requested batch size)` workers.
+With batch size 5 and concurrency 5, up to five functions are analyzed at once,
+one per worker. With concurrency 2, two workers pick up remaining functions as
+they finish. Fewer eligible functions can leave workers idle.
+Each worker has an independent DSPy predictor; Ghidra calls, including
+evidence-tool calls, remain serialized. Endpoint capacity
 determines whether concurrency helps; a server that queues inference may show
-little improvement or increased latency. Single-function rename is unaffected.
+little improvement or increased latency. More workers increase simultaneous
+requests and inference-server memory demand, and may cause rate limits, timeouts,
+or retries. Concurrency itself does not increase tokens per function, but retries
+can increase token cost. Benchmark before increasing the setting.
+Single-function rename is unaffected.
 
 For a fair comparison, use equivalent five-function batches with the same model,
 `max_iters`, evidence tools, and Obsidian settings. Compare five single calls

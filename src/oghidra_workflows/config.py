@@ -124,7 +124,7 @@ class AppConfig(ConfigModel):
     bulk_analysis_concurrency: int = Field(
         default=1,
         ge=1,
-        le=5,
+        le=25,
         description="Independent bulk analysis workers; Ghidra calls and writes remain serialized.",
     )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(

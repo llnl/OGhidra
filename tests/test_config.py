@@ -45,7 +45,8 @@ compiled_predictor: predictor.json
         ("bulk_analysis_concurrency", "2"),
         ("bulk_analysis_concurrency", True),
         ("bulk_analysis_concurrency", 0),
-        ("bulk_analysis_concurrency", 6),
+        ("bulk_analysis_concurrency", -1),
+        ("bulk_analysis_concurrency", 26),
         ("max_iter", 6),
         ("compiled_predictor", 123),
     ],
@@ -78,7 +79,7 @@ def test_lm_fields_reject_invalid_values(field, value):
         AppConfig.model_validate(data)
 
 
-@pytest.mark.parametrize("workers", [1, 2, 4, 5])
+@pytest.mark.parametrize("workers", [1, 2, 4, 5, 6, 25])
 def test_bulk_analysis_concurrency_accepts_bounded_worker_counts(workers):
     data = valid_config()
     assert AppConfig.model_validate(data).bulk_analysis_concurrency == 1

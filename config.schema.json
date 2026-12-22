@@ -199,7 +199,7 @@
     "bulk_analysis_concurrency": {
       "default": 1,
       "description": "Independent bulk analysis workers; Ghidra calls and writes remain serialized.",
-      "maximum": 5,
+      "maximum": 25,
       "minimum": 1,
       "title": "Bulk Analysis Concurrency",
       "type": "integer"
