@@ -1,13 +1,19 @@
+import asyncio
 import json
+import logging
 import re
+from time import perf_counter
 from types import SimpleNamespace
 
+import dspy
 import pytest
+from dspy.utils import DummyLM
 from mcp.types import CallToolResult, TextContent, Tool
 
 import oghidra_workflows.obsidian as obsidian_module
 import oghidra_workflows.workflow as workflow_module
-from oghidra_workflows.workflow import rename_all
+from oghidra_workflows.diagnostics import ContextFilter
+from oghidra_workflows.workflow import RenameProgram, rename_all, rename_current
 
 PROPOSAL = {
     "suggested_name": "incrementValue",
@@ -24,6 +30,17 @@ CATALOG = {
         "rename_function",
     )
 }
+
+
+@pytest.fixture
+def stage_logs(caplog):
+    context_filter = ContextFilter()
+    caplog.handler.addFilter(context_filter)
+    caplog.set_level(logging.DEBUG, logger="oghidra_workflows")
+    try:
+        yield caplog
+    finally:
+        caplog.handler.removeFilter(context_filter)
 
 
 def symbol(address, name, *, source="DEFAULT", external=False, is_thunk=False):
@@ -141,7 +158,7 @@ class Program:
 
 
 async def test_preview_filters_and_paginates_without_writing():
-    items = [symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(105)]
+    items = [symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(1005)]
     items += [
         symbol("00001000", "meaningfulName"),
         symbol("00001001", "FUN_00001001", source="USER_DEFINED"),
@@ -155,6 +172,320 @@ async def test_preview_filters_and_paginates_without_writing():
     assert result.next_cursor
     assert sum(name == "search_symbols_by_name" for name, _ in session.calls) >= 2
     assert not any(name == "rename_function" for name, _ in session.calls)
+    searches = [
+        args for name, args in session.calls if name == "search_symbols_by_name"
+    ]
+    assert [args["offset"] for args in searches] == [0, 1000]
+    assert all(args["limit"] == 1000 for args in searches)
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_bulk_progress_reports_stages_and_actual_outcomes(apply):
+    events = []
+    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(3)])
+    session.decompile_fail.add("00000001")
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
+    result = await rename_all(
+        session,
+        CATALOG,
+        Program(),
+        apply=apply,
+        progress_callback=report,
+        analysis_programs=[Program(), Program()],
+    )
+    assert result.status == "partial"
+    assert [event[0] for event in events] == list(range(1, 13))
+    assert events[0][1] is None
+    assert all(event[1] == 12 for event in events[1:])
+    messages = [event[2] for event in events]
+    assert (
+        "Discovering generic functions; discovery may scan the whole program"
+        in messages
+    )
+    assert any(message.startswith("Prepared 3 of 3 functions") for message in messages)
+    assert "Analyzed 2 of 3 functions" in messages
+    assert "Analysis skipped for 1 of 3 functions: preparation failed" in messages
+    status = "renamed" if apply else "proposed"
+    assert f"Processed 1 of 3 functions: {status}" in messages
+    assert "Processed 2 of 3 functions: failed" in messages
+    assert messages[-1] == "Batch finished: partial"
+    assert all(
+        "int f(" not in message and "/app.exe" not in message for message in messages
+    )
+
+
+async def test_bulk_progress_failure_does_not_interrupt_verified_writes():
+    async def unavailable(progress, total, message):
+        raise ConnectionError("notification unavailable")
+
+    result = await rename_all(
+        Session([symbol("00000001", "FUN_1")]),
+        CATALOG,
+        Program(),
+        apply=True,
+        progress_callback=unavailable,
+    )
+    assert result.items[0].status == "renamed"
+
+
+async def test_empty_batch_progress_finishes_without_writes():
+    events = []
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
+    session = Session([])
+    result = await rename_all(session, CATALOG, Program(), progress_callback=report)
+    assert result.items == []
+    assert events[-1] == (3, 3, "Batch finished: previewed")
+    assert not any(name == "rename_function" for name, _ in session.calls)
+
+
+@pytest.mark.parametrize("workers", [2, 4, 5, 6, 25])
+async def test_bulk_analyses_overlap_but_writes_wait_and_remain_ordered(workers):
+    batch_size = max(5, workers)
+    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(batch_size)])
+    release = asyncio.Event()
+    saturated = asyncio.Event()
+    active = 0
+    peak = 0
+    finished = []
+    later_finished = asyncio.Event()
+    progress_events = []
+
+    async def report(progress, total, message):
+        progress_events.append(message)
+
+    class ConcurrentProgram(Program):
+        def __init__(self):
+            super().__init__()
+            self.busy = False
+
+        async def acall(self, **kwargs):
+            nonlocal active, peak
+            assert not self.busy
+            self.busy = True
+            active += 1
+            peak = max(peak, active)
+            if active == workers:
+                saturated.set()
+            try:
+                await release.wait()
+                if kwargs["address"] == "00000000":
+                    await later_finished.wait()
+                finished.append(kwargs["address"])
+                later_finished.set()
+                return await super().acall(**kwargs)
+            finally:
+                active -= 1
+                self.busy = False
+
+    programs = [ConcurrentProgram() for _ in range(workers)]
+    task = asyncio.create_task(
+        rename_all(
+            session,
+            CATALOG,
+            programs[0],
+            apply=True,
+            limit=batch_size,
+            analysis_programs=programs,
+            progress_callback=report,
+        )
+    )
+    try:
+        await asyncio.wait_for(saturated.wait(), 2)
+        assert not any(name == "rename_function" for name, _ in session.calls)
+        assert (
+            sum(name == "decompile_function" for name, _ in session.calls) == batch_size
+        )
+        assert progress_events[-1].startswith(f"Prepared {batch_size} of {batch_size}")
+    finally:
+        release.set()
+        result = await task
+    assert peak == workers
+    assert len(finished) == batch_size
+    assert finished[0] != "00000000"
+    assert [item.status for item in result.items] == ["renamed"] * batch_size
+    assert [
+        args["name_or_address"]
+        for name, args in session.calls
+        if name == "rename_function"
+    ] == [f"{i:08X}" for i in range(batch_size)]
+
+
+async def test_bulk_cancellation_drains_analysis_workers_without_writes():
+    started = asyncio.Event()
+    active = 0
+    cancelled = 0
+
+    class WaitingProgram(Program):
+        async def acall(self, **kwargs):
+            nonlocal active, cancelled
+            active += 1
+            if active == 2:
+                started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                active -= 1
+                cancelled += 1
+
+    session = Session([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(5)])
+    programs = [WaitingProgram(), WaitingProgram()]
+    task = asyncio.create_task(
+        rename_all(
+            session, CATALOG, programs[0], apply=True, analysis_programs=programs
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert active == 0
+    assert cancelled == 2
+    assert not any(name == "rename_function" for name, _ in session.calls)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4, 5])
+async def test_independent_dspy_workers_preserve_typed_conservative_proposals(workers):
+    conservative = {**PROPOSAL, "suggested_name": "FUN_00000001"}
+    session = Session([symbol("00000001", "FUN_00000001")])
+    programs = [RenameProgram() for _ in range(workers)]
+    with dspy.context(lm=DummyLM([{"proposal": conservative}])):
+        result = await rename_all(
+            session, CATALOG, programs[0], apply=True, analysis_programs=programs
+        )
+    assert result.items[0].status == "unchanged"
+    assert result.items[0].proposal.model_dump() == conservative
+    assert not any(name == "rename_function" for name, _ in session.calls)
+
+
+@pytest.mark.parametrize("workers", [0, 26])
+async def test_invalid_worker_counts_are_rejected_before_ghidra_calls(workers):
+    session = Session([])
+    with pytest.raises(ValueError, match="independent programs"):
+        await rename_all(
+            session,
+            CATALOG,
+            Program(),
+            analysis_programs=[Program() for _ in range(workers)],
+        )
+    assert session.calls == []
+
+
+async def test_shared_predictor_is_rejected_before_ghidra_calls():
+    session = Session([])
+    program = Program()
+    with pytest.raises(ValueError, match="independent programs"):
+        await rename_all(
+            session, CATALOG, program, analysis_programs=[program, program]
+        )
+    assert session.calls == []
+
+
+async def test_bulk_stage_timings_do_not_log_analysis_payloads(stage_logs):
+    caplog = stage_logs
+    await rename_all(
+        Session([symbol("00000001", "FUN_1")]), CATALOG, Program(), apply=True
+    )
+    completed = [
+        record for record in caplog.records if record.message == "stage.completed"
+    ]
+    stages = {record.stage for record in completed}
+    assert {
+        "bulk.discovery",
+        "bulk.prepare",
+        "bulk.analysis",
+        "bulk.application",
+        "bulk.rename_function",
+        "bulk.verify_rename",
+    } <= stages
+    analysis = next(
+        record for record in completed if record.stage == "bulk.analyze_target"
+    )
+    assert analysis.target_index == 0
+    assert all(record.duration_ms >= 0 for record in completed)
+    assert "Returns the input plus one" not in caplog.text
+    assert "int f(int x)" not in caplog.text
+
+
+async def test_five_function_performance_comparison(stage_logs):
+    """Report controlled latency, not a promised live-model speedup."""
+    caplog = stage_logs
+
+    class TimedSession(Session):
+        def __init__(self):
+            super().__init__([symbol(f"{i:08X}", f"FUN_{i:08X}") for i in range(5)])
+            self.selected = "00000000"
+            self.first_write = None
+
+        async def call_tool(self, name, arguments):
+            await asyncio.sleep(0.001)
+            if name == "rename_function" and self.first_write is None:
+                self.first_write = perf_counter()
+            if name == "get_gui_context":
+                self.calls.append((name, arguments))
+                data = {
+                    "active_program": self.program,
+                    "active_address": self.selected,
+                    "active_function": self.symbols[self.selected]["name"],
+                }
+                return CallToolResult(content=[], structuredContent=data)
+            return await super().call_tool(name, arguments)
+
+    class TimedProgram(Program):
+        async def acall(self, **kwargs):
+            await asyncio.sleep(0.04)
+            return await super().acall(**kwargs)
+
+    outcomes = []
+    reports = []
+    for workers in [None, 1, 2, 4, 5]:
+        session = TimedSession()
+        before = len(caplog.records)
+        started = perf_counter()
+        if workers is None:
+            items = []
+            for address in session.symbols:
+                session.selected = address
+                items.append(
+                    await rename_current(session, CATALOG, TimedProgram(), apply=True)
+                )
+        else:
+            programs = [TimedProgram() for _ in range(workers)]
+            result = await rename_all(
+                session, CATALOG, programs[0], apply=True, analysis_programs=programs
+            )
+            items = result.items
+        total_ms = (perf_counter() - started) * 1000
+        assert all(item.status == "renamed" for item in items)
+        outcomes.append([item.proposal.model_dump() for item in items])
+        stages = {
+            record.stage: record.duration_ms
+            for record in caplog.records[before:]
+            if record.message == "stage.completed"
+            and record.stage
+            in {"bulk.discovery", "bulk.prepare", "bulk.analysis", "bulk.application"}
+        }
+        reports.append(
+            {
+                "mode": "five_single" if workers is None else f"bulk_{workers}",
+                "total_ms": round(total_ms, 2),
+                "first_write_ms": round((session.first_write - started) * 1000, 2),
+                "ghidra_calls": len(session.calls),
+                "stages_ms": stages,
+            }
+        )
+    assert all(outcome == outcomes[0] for outcome in outcomes)
+    print(
+        "Synthetic five-function comparison (40 ms model, 1 ms Ghidra calls; notes disabled):"
+    )
+    print(json.dumps(reports, indent=2))
 
 
 async def test_apply_uses_addresses_and_continues_after_renames():
@@ -402,14 +733,23 @@ async def test_duplicate_name_rejection_is_reported_and_other_target_continues()
 
 
 async def test_program_switch_aborts_before_next_write():
+    events = []
+
+    async def report(progress, total, message):
+        events.append((progress, total, message))
+
     class SwitchingProgram(Program):
         async def acall(self, **kwargs):
             session.program = "/other.exe"
             return await super().acall(**kwargs)
 
     session = Session([symbol("00000001", "FUN_1")])
-    result = await rename_all(session, CATALOG, SwitchingProgram(), apply=True)
+    result = await rename_all(
+        session, CATALOG, SwitchingProgram(), apply=True, progress_callback=report
+    )
     assert result.status == "aborted"
+    assert events[-1][2] == "Batch stopped: aborted"
+    assert events[-1][0] < events[-1][1]
     assert not any(name == "rename_function" for name, _ in session.calls)
 
 

@@ -41,7 +41,23 @@ lm:
 # hosted_vllm/ is the hosted server integration.
 # api_base is a base URL: do not append /models or /chat/completions.
 
+# Maximum investigation steps per function when evidence tools are enabled.
+# More steps may improve analysis, but take longer and use more tokens.
 max_iters: 6
+
+# Overall workflow deadlines include lock waits, setup, analysis, writes and notes.
+# Progress and model retries do not reset them. Restart after changing settings.
+rename_timeout_sec: 300
+bulk_rename_timeout_sec: 600
+
+# Number of functions bulk rename can analyze at the same time (1–25; default 1).
+# A batch uses no more workers than it has functions; batches allow up to 25.
+# More workers may speed up analysis if the model endpoint has spare capacity,
+# but can increase memory use, hit rate limits, or cause timeouts and retries.
+# Parallel analysis does not itself add tokens per function; retries can add cost.
+# Ghidra calls and renames still happen one at a time.
+# Start at 1 and measure performance before increasing. Restart after changes.
+bulk_analysis_concurrency: 1
 
 # pyghidra-mcp owns the GUI and serves MCP directly
 # Port 8001 avoids the example LM endpoint on port 8000.

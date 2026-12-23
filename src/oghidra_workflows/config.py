@@ -111,6 +111,22 @@ class AppConfig(ConfigModel):
         json_schema_extra={"required": ["ghidra"]},
     )
     max_iters: int = Field(default=6, gt=0)
+    rename_timeout_sec: float = Field(
+        default=300.0,
+        gt=0,
+        description="Overall single rename deadline, including setup and optional notes.",
+    )
+    bulk_rename_timeout_sec: float = Field(
+        default=600.0,
+        gt=0,
+        description="Overall bulk rename deadline; progress and retries do not reset it.",
+    )
+    bulk_analysis_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=25,
+        description="Independent bulk analysis workers; Ghidra calls and writes remain serialized.",
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO"
     )

@@ -322,8 +322,8 @@ mcp.json
 !OGhidraMCP/Module.manifest
 !OGhidraMCP/src/main/resources/Module.manifest
 
-# Codex
-.codex
+# Local Codex configuration
+/.codex/config.toml
 
 # Claude
 .claude/

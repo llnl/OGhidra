@@ -42,6 +42,11 @@ compiled_predictor: predictor.json
         ("max_iters", "6"),
         ("max_iters", True),
         ("max_iters", 0),
+        ("bulk_analysis_concurrency", "2"),
+        ("bulk_analysis_concurrency", True),
+        ("bulk_analysis_concurrency", 0),
+        ("bulk_analysis_concurrency", -1),
+        ("bulk_analysis_concurrency", 26),
         ("max_iter", 6),
         ("compiled_predictor", 123),
     ],
@@ -72,6 +77,32 @@ def test_lm_fields_reject_invalid_values(field, value):
     data["lm"][field] = value
     with pytest.raises(ValidationError):
         AppConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4, 5, 6, 25])
+def test_bulk_analysis_concurrency_accepts_bounded_worker_counts(workers):
+    data = valid_config()
+    assert AppConfig.model_validate(data).bulk_analysis_concurrency == 1
+    data["bulk_analysis_concurrency"] = workers
+    assert AppConfig.model_validate(data).bulk_analysis_concurrency == workers
+
+
+@pytest.mark.parametrize("field", ["rename_timeout_sec", "bulk_rename_timeout_sec"])
+@pytest.mark.parametrize("value", [0, -1, True, "60", float("inf"), float("nan")])
+def test_overall_deadlines_reject_nonfinite_or_nonpositive_values(field, value):
+    data = valid_config()
+    data[field] = value
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate(data)
+
+
+def test_overall_deadlines_defaults_and_numeric_overrides():
+    data = valid_config()
+    config = AppConfig.model_validate(data)
+    assert config.rename_timeout_sec == 300 and config.bulk_rename_timeout_sec == 600
+    data.update(rename_timeout_sec=20, bulk_rename_timeout_sec=30.5)
+    config = AppConfig.model_validate(data)
+    assert config.rename_timeout_sec == 20 and config.bulk_rename_timeout_sec == 30.5
 
 
 @pytest.mark.parametrize(
