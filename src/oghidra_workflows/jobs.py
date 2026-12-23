@@ -7,20 +7,22 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .diagnostics import log_context, logger, redact
+from .states import AnalysisState, InterruptionReason, JobState, WorkflowPhase
 from .workflow import BulkRenameResult, WorkflowRun
 
 MAX_JOBS = 20
 RETENTION_SEC = 30 * 60
-JobState = Literal[
-    "queued", "running", "cancelling", "completed", "timed_out", "cancelled", "failed"
-]
-TERMINAL_STATES = {"completed", "timed_out", "cancelled", "failed"}
+TERMINAL_STATES = {
+    JobState.COMPLETED,
+    JobState.TIMED_OUT,
+    JobState.CANCELLED,
+    JobState.FAILED,
+}
 
 
 class BulkJobArguments(BaseModel):
@@ -33,7 +35,7 @@ class BulkJobArguments(BaseModel):
 class RenameJobStatus(BaseModel):
     job_id: str
     state: JobState
-    phase: str
+    phase: WorkflowPhase
     elapsed_sec: float
     selected_count: int | None
     analyzed_count: int
@@ -62,7 +64,7 @@ class RenameJob:
     arguments: BulkJobArguments
     run: WorkflowRun
     created_at: float
-    state: JobState = "queued"
+    state: JobState = JobState.QUEUED
     task: asyncio.Task | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     finished_at: float | None = None
@@ -82,7 +84,7 @@ class RenameJob:
         processed = [ready for ready in attempts if ready.processed]
         selected = (
             self.run.selected_count
-            if self.run.result is not None and self.run.phase != "discovery"
+            if self.run.result is not None and self.run.phase != WorkflowPhase.DISCOVERY
             else None
         )
         return RenameJobStatus(
@@ -97,11 +99,14 @@ class RenameJob:
             selected_count=selected,
             analyzed_count=sum(
                 ready.item.proposal is not None
-                or (ready.analysis_state == "failed" and ready.function is not None)
+                or (
+                    ready.analysis_state == AnalysisState.FAILED
+                    and ready.function is not None
+                )
                 for ready in attempts
             ),
             processed_count=len(processed),
-            counts=dict(Counter(ready.item.status for ready in processed)),
+            counts=dict(Counter(str(ready.item.status) for ready in processed)),
             last_progress_at=self.last_progress_at,
             message=self.message,
             result_available=self.final_result is not None,
@@ -183,27 +188,29 @@ class RenameJobs:
         with log_context(request_id=job.job_id):
             try:
                 if job.run.cancel_requested:
-                    job.state = "cancelled"
+                    job.state = JobState.CANCELLED
                     job.error = "Cancelled before workflow execution"
                     return
-                job.state = "running"
+                job.state = JobState.RUNNING
                 logger.info("job.started")
                 result = await self.runner(job)
                 job.final_result = result.model_copy(deep=True)
-                job.state = job.run.stop_reason or "completed"
+                job.state = JobState(job.run.stop_reason or JobState.COMPLETED)
             except asyncio.CancelledError:
                 if job.run.cancel_requested or job.run.stop_reason:
-                    job.state = job.run.stop_reason or "cancelled"
+                    job.state = JobState(job.run.stop_reason or JobState.CANCELLED)
                     if job.run.result is not None:
-                        recovered = job.run.interrupted_result(job.state)
+                        recovered = job.run.interrupted_result(
+                            InterruptionReason(job.state)
+                        )
                         job.final_result = recovered.model_copy(deep=True)
                     else:
                         job.error = "Job interrupted before a result was captured"
                 else:
-                    job.state = "failed"
+                    job.state = JobState.FAILED
                     job.error = "Background worker was unexpectedly cancelled"
             except Exception as exc:  # noqa: BLE001 - retain terminal errors for later retrieval.
-                job.state = job.run.stop_reason or "failed"
+                job.state = JobState(job.run.stop_reason or JobState.FAILED)
                 job.error = redact(str(exc))[:500]
             finally:
                 job.finished_at = asyncio.get_running_loop().time()
@@ -245,8 +252,8 @@ class RenameJobs:
         if job.state not in TERMINAL_STATES and not job.run.cancel_requested:
             job.run.cancel_requested = True
             previous = job.state
-            job.state = "cancelling"
-            if previous == "running":
+            job.state = JobState.CANCELLING
+            if previous == JobState.RUNNING:
                 job.task.cancel()
         return job.snapshot()
 

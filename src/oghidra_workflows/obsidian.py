@@ -4,12 +4,13 @@ import json
 import re
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 from mcp import ClientSession
 from pydantic import BaseModel
 
 from .diagnostics import logger, operation, redact
+from .states import AnalysisState, BulkItemStatus, WorkflowPhase
 from .workflow import Proposal, result_data
 
 
@@ -22,6 +23,46 @@ class FunctionLink(BaseModel):
 
 class NoteCollisionError(ValueError):
     """A note path is already owned by another function."""
+
+
+def analysis_note_content(content: str) -> str:
+    """Remove automated status sections from a note supplied to model analysis.
+
+    Args:
+        content (str): Complete Markdown note; LF and CRLF are preserved.
+
+    Returns:
+        str: Content outside level-two Workflow Status sections. Peer headings
+            and separators end a section; fenced examples are left intact.
+    """
+    kept = []
+    skipping = False
+    fence = ""
+    for line in content.splitlines(keepends=True):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if fence:
+            if (
+                marker
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip()
+            ):
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            heading = re.match(
+                r"^ {0,3}(#{1,2})[ \t]+(.*?)[ \t]*#*[ \t]*$", line.rstrip("\r\n")
+            )
+            if heading:
+                skipping = (
+                    len(heading[1]) == 2 and heading[2].strip() == "Workflow Status"
+                )
+            elif re.fullmatch(r" {0,3}---[ \t]*", line.rstrip("\r\n")):
+                skipping = False
+        if not skipping:
+            kept.append(line)
+    return "".join(kept)
 
 
 class FunctionNote(BaseModel):
@@ -305,9 +346,9 @@ def note_matches_function(content: str, binary_name: str, address: str) -> bool:
 def update_workflow_status(
     content: str,
     request_id: str,
-    analysis_state: str,
-    outcome: str,
-    phase: str,
+    analysis_state: AnalysisState,
+    outcome: BulkItemStatus,
+    phase: WorkflowPhase | Literal[""],
     detail: str,
 ) -> str:
     """Replace only the automated status section, retaining all other note content."""
@@ -336,9 +377,9 @@ async def write_workflow_status_note(
     address: str,
     old_name: str,
     request_id: str,
-    analysis_state: str,
-    outcome: str,
-    phase: str,
+    analysis_state: AnalysisState,
+    outcome: BulkItemStatus,
+    phase: WorkflowPhase | Literal[""],
     detail: str,
 ) -> None:
     """Persist an attempt status without changing names, moving notes, or losing analysis."""

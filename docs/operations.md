@@ -255,6 +255,21 @@ existing note path and names; only verified renames can move notes and set a new
 current name. Successful attempts replace stale failure status. Previews and
 unattempted functions never write notes.
 
+Workflow Status is output-only for naming analysis. Single and bulk workflows
+remove that section before applying the 2,000-character prior-note context limit,
+while keeping analysis and human annotations. Complete notes remain available for
+identity checks and persistence; existing notes need no migration.
+
+The configured Obsidian `vault_read` and `search_simple` evidence tools follow the
+same rule. Search evidence reads each candidate note, removes status, excludes
+hits that match only status, and rebuilds excerpts from the remaining text. It
+omits upstream snippets and scores because they may reflect status content.
+These extra vault reads share the existing workflow deadline and cancellation;
+they make no model requests. Supported responses are plain or JSON-encoded note
+text, `content` envelopes, and JSON search lists or `result` list envelopes.
+Unsupported responses fail instead of forwarding unfiltered fragments. Custom
+evidence tools have their own response formats and are outside this guarantee.
+
 Each item reports `note_status` as `not_attempted`, `written`,
 `unavailable`, or `failed`, with `note_detail` for a skipped or failed note.
 These fields do not change the Ghidra rename status or `counts`. If Obsidian

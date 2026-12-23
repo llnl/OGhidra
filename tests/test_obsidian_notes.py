@@ -16,6 +16,81 @@ def reply(text="", *, error=False):
     return CallToolResult(content=[TextContent(type="text", text=text)], isError=error)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ("## Workflow Status\n- Detail: diagnostic\n", ""),
+        (
+            "## Behavior Analysis\nUseful.\n## Workflow Status\n- Detail: diagnostic\n### Detail\nHidden.\n## Human Notes\nKeep.\n",
+            "## Behavior Analysis\nUseful.\n## Human Notes\nKeep.\n",
+        ),
+        (
+            "## Workflow Status\n```\n## Human Notes\nHidden.\n```\n# Next\nKeep.\n",
+            "# Next\nKeep.\n",
+        ),
+        (
+            "```markdown\n## Workflow Status\nExample.\n```\n## Human Notes\nKeep.\n",
+            "```markdown\n## Workflow Status\nExample.\n```\n## Human Notes\nKeep.\n",
+        ),
+        (
+            "## Workflow Status\nHidden.\n## Human Notes\nKeep.\n## Workflow Status\nHidden again.\n",
+            "## Human Notes\nKeep.\n",
+        ),
+        ("## Human Notes\nUnchanged.\n", "## Human Notes\nUnchanged.\n"),
+    ],
+)
+def test_analysis_note_content_excludes_only_status_sections(
+    newline, content, expected
+):
+    from oghidra_workflows.obsidian import analysis_note_content
+
+    assert analysis_note_content(content.replace("\n", newline)) == expected.replace(
+        "\n", newline
+    )
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_model_context_filters_status_before_truncation(monkeypatch, bulk):
+    from types import SimpleNamespace
+
+    from test_bulk_workflow import CATALOG as BULK_CATALOG
+    from test_bulk_workflow import PROPOSAL, symbol
+    from test_bulk_workflow import Session as BulkSession
+    from test_workflow import CATALOG, Session
+
+    from oghidra_workflows import obsidian, workflow
+
+    note = "## Workflow Status\n" + "diagnostic\n" * 300
+    note += "## Behavior Analysis\nUseful prior analysis.\n## Human Notes\nKeep annotation.\n"
+    seen = []
+
+    async def read_note(*args):
+        return note, "functions/FUN_1.md"
+
+    class Program:
+        async def acall(self, **kwargs):
+            seen.append(kwargs["existing_analysis"])
+            return SimpleNamespace(proposal=PROPOSAL)
+
+    monkeypatch.setattr(obsidian, "read_function_note", read_note)
+    if bulk:
+        await workflow.rename_all(
+            BulkSession([symbol("00000001", "FUN_1")]),
+            BULK_CATALOG,
+            Program(),
+            obsidian_session=object(),
+            vault_path="/vault",
+        )
+    else:
+        await workflow.rename_current(
+            Session(), CATALOG, Program(), False, object(), "/vault"
+        )
+    assert len(seen) == 1
+    assert "Useful prior analysis." in seen[0] and "Keep annotation." in seen[0]
+    assert "diagnostic" not in seen[0] and "Workflow Status" not in seen[0]
+
+
 def test_workflow_status_preserves_analysis_and_replaces_previous_attempt():
     from oghidra_workflows.obsidian import update_workflow_status
 

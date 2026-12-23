@@ -38,6 +38,7 @@ from .diagnostics import (
     resolve_log_file,
 )
 from .jobs import BulkJobArguments, RenameJobResult, RenameJobs, RenameJobStatus
+from .states import BulkStatus, InterruptionReason, RenameStatus, WorkflowPhase
 from .workflow import (
     BulkRenameResult,
     RenameProgram,
@@ -75,14 +76,14 @@ async def _workflow_execution(
                     )
                 await lock.acquire()
                 acquired = True
-                run.phase = "MCP setup"
+                run.phase = WorkflowPhase.MCP_SETUP
                 connection = (
                     connect(config.mcp_servers, serialize_ghidra=True)
                     if bulk
                     else connect(config.mcp_servers)
                 )
                 sessions, catalogs, tools = await connection.__aenter__()
-                run.phase = "model setup"
+                run.phase = WorkflowPhase.MODEL_SETUP
                 yield run, sessions, catalogs, tools
                 run.check_deadline()
         except WorkflowDeadlineExceeded:
@@ -90,7 +91,7 @@ async def _workflow_execution(
         except asyncio.CancelledError:
             if not run.cancel_requested:
                 raise
-            run.result = run.interrupted_result("cancelled")
+            run.result = run.interrupted_result(InterruptionReason.CANCELLED)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -281,12 +282,12 @@ def build_server(config: AppConfig) -> FastMCP:
                             )
                         run.result = result
                 result = run.result
-                if result.status == "verification_failed":
+                if result.status == RenameStatus.VERIFICATION_FAILED:
                     result.detail += f" [request_id={request_id}]"
                 logger.log(
                     (
                         logging.WARNING
-                        if result.status == "verification_failed"
+                        if result.status == RenameStatus.VERIFICATION_FAILED
                         else logging.INFO
                     ),
                     "workflow.completed",
@@ -349,7 +350,7 @@ def build_server(config: AppConfig) -> FastMCP:
                     request_id,
                     progress_callback=report_progress,
                 )
-                if result.status in {"partial", "aborted"}:
+                if result.status in {BulkStatus.PARTIAL, BulkStatus.ABORTED}:
                     result.detail += f" [request_id={request_id}]"
                 logger.info(
                     "workflow.completed",
