@@ -562,6 +562,8 @@ class CustomAPIClient:
         # Construct API endpoint URL
         if self.base_url.endswith("/chat/completions") or self.base_url.endswith("/v1/chat/completions"):
             api_url = self.base_url
+        elif self.base_url.endswith("/v1"):
+            api_url = f"{self.base_url}/chat/completions"
         else:
             api_url = f"{self.base_url}/v1/chat/completions"
 
@@ -740,6 +742,8 @@ class CustomAPIClient:
                 base = base[: -len("/v1/chat/completions")]
             elif base.endswith("/chat/completions"):
                 base = base[: -len("/chat/completions")]
+            elif base.endswith("/v1"):
+                base = base[: -len("/v1")]
             api_url = f"{base.rstrip('/')}/v1/embeddings"
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
