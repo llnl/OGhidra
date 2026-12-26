@@ -216,6 +216,8 @@ CUSTOM_API_MODEL=your-model-name
 CUSTOM_API_EMBEDDING_MODEL=your-embedding-model
 ```
 
+Include `/chat/completions` in `CUSTOM_API_URL` (for example, `https://api.example.com/v1/chat/completions`). Passing a base URL that stops at `/v1` causes the client to append `/v1/chat/completions` instead of `/chat/completions`.
+
 ### Context Management Settings
 
 Adjust based on your model's context window:
